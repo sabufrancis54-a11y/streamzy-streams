@@ -272,7 +272,20 @@ async function getAllowedHosts() {
   const now = Date.now();
   if (now - _allowedCache.t < 60 * 1000) return _allowedCache.set;
 
-  const set = new Set(['archive.org']);
+  const set = new Set([
+    'archive.org',
+    'pixeldrain.com',
+    'pixeldrain.dev',
+    'hubcloud.one',
+    'hubcloud.cx',
+    'hubcloud.ink',
+    'hubcloud.dad',
+    'gadgetsweb.xyz',
+    'gamerxyt.com',
+    'drive.google.com',
+    'drive.usercontent.google.com',
+    'video-downloads.googleusercontent.com',
+  ]);
   for (const site of sites) {
     for (const seed of site.seeds || []) {
       try { set.add(new URL(seed).hostname); } catch (_) {}

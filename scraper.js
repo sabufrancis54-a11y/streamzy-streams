@@ -341,7 +341,7 @@ const movieUrlRe = /\/movie\/\d+|\/page-\d+|\/(?:movies?|series|tv|shows?|film|w
 // ---------------------------------------------------------------------------
 function isGdriveUrl(url) { return /drive\.google\.com|drive\.usercontent\.google\.com|docs\.google\.com/i.test(url); }
 function isGofileUrl(url) { return /gofile\.io/i.test(url); }
-function isBrowserHostUrl(url) { return /hubcloud\.|dotflix\.|streamtape\.|doodstream\.|dood\.|filemoon\.|streamlare\.|mp4upload\./i.test(url); }
+function isBrowserHostUrl(url) { return /dotflix\.|streamtape\.|doodstream\.|dood\.|filemoon\.|streamlare\.|mp4upload\./i.test(url); }
 function isSocialUrl(url) {
   try { return SOCIAL_HOST_RE.test(new URL(url).hostname); }
   catch (_) { return SOCIAL_HOST_RE.test(url); }
@@ -358,8 +358,40 @@ async function resolveGdrive(url, found) {
   const m = url.match(/(?:\/file\/d\/|[?&]id=)([a-zA-Z0-9_-]{20,})/);
   if (!m) return;
   const fileId = m[1];
-  addDirect(found, 'https://drive.google.com/uc?export=download&id=' + fileId, { host: 'drive.google.com', viaContentType: true });
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+  // 1. Try direct link with confirm=yes (works for some files)
+  const direct = 'https://drive.google.com/uc?export=download&id=' + fileId;
+  addDirect(found, direct, { host: 'drive.google.com', viaContentType: true });
   addDirect(found, 'https://drive.usercontent.google.com/download?id=' + fileId + '&export=download', { host: 'drive.google.com', viaContentType: true });
+
+  // 2. Check if it's a large-file interstitial; parse confirm token
+  try {
+    const r = await axios.get(direct, {
+      headers: { 'User-Agent': UA },
+      timeout: 10000,
+      validateStatus: () => true,
+      maxRedirects: 5,
+    });
+    const ct = (r.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('html')) {
+      const html = String(r.data || '');
+      // token appears in: confirm=TOKEN&id=... or name="confirm" value="TOKEN"
+      const tokenMatch = html.match(/confirm=([a-zA-Z0-9_-]+)&(?:amp;)?id=/)
+        || html.match(/name="confirm"\s+value="([^"]+)"/)
+        || html.match(/[?&]confirm=([a-zA-Z0-9_-]{20,})/);
+      if (tokenMatch && tokenMatch[1]) {
+        const token = tokenMatch[1];
+        const confirmed = 'https://drive.google.com/uc?export=download&confirm=' + token + '&id=' + fileId;
+        addDirect(found, confirmed, { host: 'drive.google.com', viaContentType: true });
+        console.log('[gdrive] confirm token found:', token.slice(0, 12) + '...');
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  console.log('[gdrive] resolved file id:', fileId);
 }
 
 async function resolveGofile(url, found, responseHosts) {
@@ -430,6 +462,101 @@ async function resolvePixeldrain(url, found) {
     sizeBytes: sizeBytes,
   });
   console.log('[pixeldrain] resolved:', id, 'size:', sizeLabel || 'unknown');
+}
+
+async function resolveHubCloud(url, found, responseHosts) {
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  const headers = { 'User-Agent': UA, 'Referer': url };
+
+  try { responseHosts.add(new URL(url).hostname); } catch (_) {}
+  console.log('[hubcloud] starting:', url.slice(0, 100));
+
+  let html = '';
+  try {
+    const r = await http.get(url);
+    html = String(r.data || '');
+  } catch (e) {
+    console.log('[hubcloud] landing fetch failed:', e.message);
+    return;
+  }
+
+  // Step 1: find intermediate generator URL (gamerxyt.com/hubcloud.php?...)
+  let intermediate = null;
+  const gamerMatch = html.match(/https?:\/\/gamerxyt\.com\/hubcloud\.php\?[^"'\s<>]+/i);
+  if (gamerMatch) intermediate = gamerMatch[0];
+
+  if (!intermediate) {
+    // fallback: look for any /download or /drive link
+    const $ = cheerio.load(html);
+    const dl = $('a[href*="/download"], a[href*="/drive/"]').first().attr('href');
+    if (dl) intermediate = absoluteUrl(url, dl);
+  }
+
+  if (!intermediate) {
+    console.log('[hubcloud] no intermediate link found');
+    return;
+  }
+
+  console.log('[hubcloud] intermediate:', intermediate.slice(0, 100));
+
+  // Step 2: fetch intermediate with Referer = landing URL
+  let intermediateHtml = '';
+  try {
+    const r = await http.get(intermediate, { headers: { ...headers, Referer: url } });
+    intermediateHtml = String(r.data || '');
+  } catch (e) {
+    console.log('[hubcloud] intermediate fetch failed:', e.message);
+    return;
+  }
+
+  // Step 3: parse mirror links (FSLv2, FSL Server, BuzzServer, 10Gbps Server)
+  const $i = cheerio.load(intermediateHtml);
+  const mirrors = [];
+  $i('a[href]').each((_, el) => {
+    const href = $i(el).attr('href') || '';
+    const text = ($i(el).text() || '').toLowerCase();
+    if (/download|fsl|buzz|10gbps|server/i.test(text) || /\.(mkv|mp4|m3u8|zip|rar)/i.test(href)) {
+      const abs = absoluteUrl(intermediate, href);
+      if (abs) mirrors.push({ url: abs, label: text.trim() });
+    }
+  });
+
+  console.log('[hubcloud] mirrors found:', mirrors.length);
+
+  // Step 4: for each mirror, follow /download redirect
+  for (const mirror of mirrors.slice(0, 5)) {
+    try {
+      const finalRes = await axios.get(mirror.url, {
+        headers: { ...headers, Referer: intermediate },
+        timeout: 15000,
+        maxRedirects: 0,
+        validateStatus: () => true,
+      });
+
+      const location = finalRes.headers['location'];
+      if (location && /^https?:\/\//.test(location)) {
+        const finalUrl = location;
+        if (!found.has(finalUrl)) {
+          addDirect(found, finalUrl, {
+            host: parseHost(finalUrl),
+            viaContentType: true,
+            sourceSite: 'HubCloud',
+          });
+          console.log('[hubcloud] captured:', finalUrl.slice(0, 120));
+        }
+      }
+    } catch (e) {
+      // ignore per-mirror failures
+    }
+  }
+
+  // Fallback: scan HTML for direct video URLs
+  for (const u of collectUrls(intermediateHtml)) {
+    if (!SOCIAL_HOST_RE.test(u) && !found.has(u)) {
+      addDirect(found, u, { host: parseHost(u), viaContentType: true });
+      console.log('[hubcloud] captured from html:', u.slice(0, 120));
+    }
+  }
 }
 
 async function resolveViaBrowserClicks(url, found, responseHosts) {
@@ -709,6 +836,7 @@ async function resolveDownload(url, found, responseHosts, depth) {
  if (isGdriveUrl(url)) { await resolveGdrive(url, found); return; }
  if (isGofileUrl(url)) { await resolveGofile(url, found, responseHosts); return; }
  if (isPixeldrainUrl(url)) { await resolvePixeldrain(url, found); return; }
+ if (/hubcloud\./i.test(url)) { await resolveHubCloud(url, found, responseHosts); return; }
  if (isBrowserHostUrl(url)) { await resolveViaBrowserClicks(url, found, responseHosts); return; }
 
   const beforeSize = found.size;
