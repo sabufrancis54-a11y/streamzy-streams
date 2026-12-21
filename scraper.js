@@ -16,8 +16,8 @@ const os = require('os');
 const puppeteerExec = require('puppeteer'); // add at top if not already there
 
 const IS_VISIBLE = process.env.HEADLESS === 'false';
-const INITIAL_WAIT_MS = IS_VISIBLE ? Number(process.env.INITIAL_WAIT_MS || 30000) : 6000;
-const POST_CLICK_WAIT_MS = IS_VISIBLE ? 8000 : 5000;
+const INITIAL_WAIT_MS = IS_VISIBLE ? Number(process.env.INITIAL_WAIT_MS || 30000) : 3000;
+const POST_CLICK_WAIT_MS = IS_VISIBLE ? 8000 : 3000;
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -438,6 +438,13 @@ async function resolveViaBrowserClicks(url, found, responseHosts) {
   try { hostname = new URL(url).hostname; } catch (_) {}
   console.log('[browser] opening', hostname);
 
+  // Skip dotflix sessions when residential proxy is not enabled — Turnstile will never solve
+  const useResidential = process.env.BROWSERLESS_RESIDENTIAL === '1';
+  if (/dotflix\.website$/i.test(hostname) && !useResidential) {
+    console.log('[browser] skipping dotflix (no residential proxy): ' + hostname);
+    return;
+  }
+
   await withPage(async (page) => {
       page.on('response', async (resp) => {
       try {
@@ -526,7 +533,7 @@ async function resolveViaBrowserClicks(url, found, responseHosts) {
       } catch (e) {}
     }
 
-for (let round = 0; round < 4; round++) {
+for (let round = 0; round < 2; round++) {
   const clicked = await page.evaluate(() => {
     let n = 0;
     const els = document.querySelectorAll('a, button, [role="button"]');
