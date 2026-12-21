@@ -60,14 +60,11 @@ async function getBrowser() {
   if (!token) throw new Error('BROWSERLESS_TOKEN env var is not set');
 
   // Use residential proxy only if you're being blocked; it costs extra units
-  const useResidential = process.env.BROWSERLESS_RESIDENTIAL === '1';
-  const params = new URLSearchParams({
-    token,
-    solveCaptchas: 'true',
-    timeout: '300000',
-  });
-  if (useResidential) params.set('proxy', 'residential');
-
+const params = new URLSearchParams({
+  token,
+  solveCaptchas: 'true',
+  timeout: '120000', // Free plan max session is 2 min; above that returns 400
+});
   const endpoint = `wss://production-sfo.browserless.io/stealth?${params.toString()}`;
   console.log('[browser] connecting to Browserless');
 
