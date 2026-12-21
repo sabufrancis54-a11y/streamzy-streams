@@ -620,6 +620,62 @@ app.get('/debug/dotflix3', async (req, res) => {
   } catch (e) { res.json({ error: e.message }); }
 });
 
+app.get('/debug/dotflix4', async (req, res) => {
+  const url = req.query.url;
+  if (!url) return res.status(400).json({ error: 'missing url' });
+  const axios = require('axios');
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  const host = new URL(url).hostname;
+  const code = url.split('/').filter(Boolean).pop();
+
+  const results = {};
+
+  const getEndpoints = [
+    `/api/share-verification?code=${code}`,
+    `/api/extract-download?code=${code}`,
+    `/api/generate-quick-download?code=${code}`,
+    `/api/watch-entry?code=${code}`,
+    `/api/share-artwork?lookup=${code}`,
+  ];
+
+  for (const ep of getEndpoints) {
+    try {
+      const r = await axios.get('https://' + host + ep, {
+        headers: { 'User-Agent': UA, 'Referer': url, 'Accept': 'application/json' },
+        timeout: 10000, validateStatus: () => true,
+      });
+      results['GET ' + ep] = {
+        status: r.status,
+        ct: (r.headers['content-type'] || '').split(';')[0],
+        body: String(r.data || '').slice(0, 500),
+      };
+    } catch (e) { results['GET ' + ep] = { error: e.message }; }
+  }
+
+  const postEndpoints = [
+    '/api/share-verification',
+    '/api/extract-download',
+    '/api/generate-quick-download',
+    '/api/watch-entry',
+  ];
+
+  for (const ep of postEndpoints) {
+    try {
+      const r = await axios.post('https://' + host + ep, { code, shareCode: code, id: code }, {
+        headers: { 'User-Agent': UA, 'Referer': url, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        timeout: 10000, validateStatus: () => true,
+      });
+      results['POST ' + ep] = {
+        status: r.status,
+        ct: (r.headers['content-type'] || '').split(';')[0],
+        body: String(r.data || '').slice(0, 500),
+      };
+    } catch (e) { results['POST ' + ep] = { error: e.message }; }
+  }
+
+  res.json({ code, host, results });
+});
+
 app.use((_req, res) => res.status(404).send('Not found'));
 
 const server = app.listen(PORT, '0.0.0.0', () => {
