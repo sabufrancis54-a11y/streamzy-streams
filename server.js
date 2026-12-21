@@ -542,6 +542,84 @@ app.get('/debug/dotflix2', async (req, res) => {
   } catch (e) { res.json({ error: e.message }); }
 });
 
+app.get('/debug/dotflix3', async (req, res) => {
+  const url = req.query.url;
+  if (!url) return res.status(400).json({ error: 'missing url' });
+  const axios = require('axios');
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  const host = new URL(url).hostname;
+  const shareId = url.split('/').filter(Boolean).pop();
+
+  try {
+    // 1. Fetch HTML and collect all _next/static chunk URLs
+    const pageRes = await axios.get(url, {
+      headers: { 'User-Agent': UA, 'Referer': 'https://mallumv.study/' },
+      timeout: 15000, validateStatus: () => true,
+    });
+    const html = String(pageRes.data || '');
+    const chunks = [...new Set([...html.matchAll(/\/_next\/static\/chunks\/[a-zA-Z0-9._-]+\.js/g)].map(m => m[0]))];
+
+    // Also grab chunks referenced in RSC payload
+    const rscChunkRe = /self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g;
+    let rm;
+    while ((rm = rscChunkRe.exec(html)) !== null) {
+      const s = rm[1].replace(/\\"/g, '"');
+      const found = s.match(/\/_next\/static\/chunks\/[a-zA-Z0-9._-]+\.js/g) || [];
+      for (const c of found) chunks.push(c);
+    }
+    const uniqueChunks = [...new Set(chunks)];
+
+    // 2. Download each chunk and grep for API / video patterns
+    const findings = [];
+    for (const chunk of uniqueChunks.slice(0, 40)) {
+      try {
+        const js = await axios.get('https://' + host + chunk, {
+          headers: { 'User-Agent': UA, 'Referer': url },
+          timeout: 10000, validateStatus: () => true,
+        });
+        const body = String(js.data || '');
+        if (body.length > 3000000) continue; // skip massive chunks
+        const patterns = {
+          apiPaths: [...new Set([...body.matchAll(/["'`](\/[a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9_:-]+)*)["'`]/g)].map(m => m[1]))]
+            .filter(p => /\/(api|share|video|stream|file|content|play|watch|hls|m3u8|source|download)/i.test(p)),
+          m3u8Refs: [...new Set([...body.matchAll(/["'`]([^"'`]*\.m3u8[^"'`]*)["'`]/gi)].map(m => m[1]))].slice(0, 5),
+          fetchCalls: [...new Set([...body.matchAll(/fetch\(\s*["'`]([^"'`]+)["'`]/g)].map(m => m[1]))].slice(0, 10),
+          baseUrls: [...new Set([...body.matchAll(/["'`](https?:\/\/[a-zA-Z0-9.-]+\.[a-z]{2,}[^"'`]*)["'`]/gi)].map(m => m[1]))].slice(0, 10),
+        };
+        if (patterns.apiPaths.length || patterns.m3u8Refs.length || patterns.fetchCalls.length) {
+          findings.push({ chunk, size: body.length, ...patterns });
+        }
+      } catch (e) { findings.push({ chunk, error: e.message }); }
+    }
+
+    // 3. Also try common Next.js API patterns with the shareId in the path
+    const candidatePaths = [
+      `/api/share/${shareId}`, `/api/v1/share/${shareId}`, `/api/files/${shareId}`,
+      `/api/v2/share/${shareId}`, `/api/d/${shareId}`, `/api/s/${shareId}`,
+      `/api/share/info/${shareId}`, `/api/share/${shareId}/info`,
+      `/api/links/${shareId}`, `/api/resolve/${shareId}`,
+    ];
+    const apiTries = [];
+    for (const p of candidatePaths) {
+      try {
+        const r = await axios.get('https://' + host + p, {
+          headers: { 'User-Agent': UA, 'Referer': url, 'Accept': 'application/json' },
+          timeout: 8000, validateStatus: () => true,
+        });
+        const ct = (r.headers['content-type'] || '');
+        apiTries.push({ path: p, status: r.status, ct: ct.split(';')[0], snippet: String(r.data || '').slice(0, 200) });
+      } catch (e) { apiTries.push({ path: p, error: e.message }); }
+    }
+
+    res.json({
+      chunkCount: uniqueChunks.length,
+      chunksAnalyzed: findings.length,
+      findings,
+      apiTries,
+    });
+  } catch (e) { res.json({ error: e.message }); }
+});
+
 app.use((_req, res) => res.status(404).send('Not found'));
 
 const server = app.listen(PORT, '0.0.0.0', () => {
