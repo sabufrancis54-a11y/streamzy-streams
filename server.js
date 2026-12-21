@@ -700,6 +700,11 @@ app.get('/debug/dotflix4', async (req, res) => {
   res.json({ code, host, results });
 });
 
+app.get('/debug/clearcache', (_req, res) => {
+  require('./scraper').clearCache();
+  res.json({ ok: true, cleared: true });
+});
+
 app.use((_req, res) => res.status(404).send('Not found'));
 
 const server = app.listen(PORT, '0.0.0.0', () => {
