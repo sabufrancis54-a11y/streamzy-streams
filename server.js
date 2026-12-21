@@ -475,6 +475,73 @@ app.get('/debug/dotflix', async (req, res) => {
   }
 });
 
+app.get('/debug/dotflix2', async (req, res) => {
+  const url = req.query.url;
+  if (!url) return res.status(400).json({ error: 'missing url' });
+  const axios = require('axios');
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  const host = new URL(url).hostname;
+  const shareId = url.split('/').filter(Boolean).pop();
+
+  try {
+    const r = await axios.get(url, {
+      headers: { 'User-Agent': UA, 'Referer': 'https://mallumv.study/' },
+      timeout: 15000, validateStatus: () => true,
+    });
+    const html = String(r.data || '');
+
+    // Extract Next.js App Router RSC chunks
+    const rscChunks = [];
+    const pushRe = /self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g;
+    let m;
+    while ((m = pushRe.exec(html)) !== null) {
+      try { rscChunks.push(JSON.parse('"' + m[1] + '"')); }
+      catch (_) { rscChunks.push(m[1]); }
+    }
+    const rscAll = rscChunks.join('\n');
+
+    // Try fetching the RSC payload directly (Next.js pattern)
+    let rscDirect = null;
+    try {
+      const rscRes = await axios.get(url + (url.includes('?') ? '&' : '?') + '_rsc=1', {
+        headers: { 'User-Agent': UA, 'Referer': url, 'RSC': '1' },
+        timeout: 15000, validateStatus: () => true,
+      });
+      rscDirect = { status: rscRes.status, length: String(rscRes.data || '').length, snippet: String(rscRes.data || '').slice(0, 600) };
+    } catch (e) { rscDirect = { error: e.message }; }
+
+    const allText = html + '\n' + rscAll;
+    const m3u8 = [...new Set([...allText.matchAll(/https?:\/\/[^\s"'<>\\]+?\.m3u8[^\s"'<>\\]*/gi)].map(m => m[0]))];
+    const mp4  = [...new Set([...allText.matchAll(/https?:\/\/[^\s"'<>\\]+?\.mp4[^\s"'<>\\]*/gi)].map(m => m[0]))];
+    const mkv  = [...new Set([...allText.matchAll(/https?:\/\/[^\s"'<>\\]+?\.mkv[^\s"'<>\\]*/gi)].map(m => m[0]))];
+    const apiCalls = [...new Set([...allText.matchAll(/["'](\/[a-z0-9_\/-]*(?:api|share|stream|video|file)[a-z0-9_\/-]*)["']/gi)].map(m => m[1]))];
+
+    const apiEndpoints = [];
+    for (const pattern of [
+      `/api/share/${shareId}`, `/api/v1/share/${shareId}`, `/api/video/${shareId}`,
+      `/api/info/${shareId}`, `/api/stream/${shareId}`, `/api/files/${shareId}`,
+    ]) {
+      try {
+        const apiRes = await axios.get('https://' + host + pattern, {
+          headers: { 'User-Agent': UA, 'Referer': url },
+          timeout: 10000, validateStatus: () => true,
+        });
+        apiEndpoints.push({ path: pattern, status: apiRes.status, ct: apiRes.headers['content-type'], body: String(apiRes.data || '').slice(0, 400) });
+      } catch (e) { apiEndpoints.push({ path: pattern, error: e.message }); }
+    }
+
+    res.json({
+      status: r.status, htmlLength: html.length,
+      rscChunkCount: rscChunks.length, rscTotalLength: rscAll.length,
+      rscDirect,
+      m3u8: m3u8.slice(0, 10), mp4: mp4.slice(0, 10), mkv: mkv.slice(0, 10),
+      apiCalls: apiCalls.slice(0, 15),
+      apiEndpoints,
+      rscSnippet: rscAll.slice(0, 2000),
+    });
+  } catch (e) { res.json({ error: e.message }); }
+});
+
 app.use((_req, res) => res.status(404).send('Not found'));
 
 const server = app.listen(PORT, '0.0.0.0', () => {
