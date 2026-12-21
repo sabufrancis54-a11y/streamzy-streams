@@ -842,11 +842,20 @@ async function extractStreams(pageUrl, site, forceFresh) {
       if (!SOCIAL_HOST_RE.test(u)) addDirect(found, u, { sourceSite: site.name, host: parseHost(u) });
     }
 
-    let dls = collectDownloadLinks(movieHtml, pageUrl);
+     let dls = collectDownloadLinks(movieHtml, pageUrl);
 if (dls.length === 0) {
-  console.log('[extract] static HTML has 0 download links â€” loading movie page in puppeteer');
+  console.log('[extract] static HTML has 0 download links — loading movie page in puppeteer');
   dls = await collectDownloadLinksViaPuppeteer(pageUrl);
 }
+
+    // Filter to links belonging to THIS movie only (kills sidebar "related movies" links)
+    const movieId = pageUrl.match(/\/(\d+)\//)?.[1];
+    if (movieId) {
+      const before = dls.length;
+      dls = dls.filter((d) => d && d.url && d.url.includes('/' + movieId + '/'));
+      console.log('[extract] movie filter: ' + before + ' -> ' + dls.length + ' (movieId ' + movieId + ')');
+    }
+
     console.log('[extract] download links found:', dls.length);
     dls.forEach((d) => console.log('  DL:', d.text.slice(0, 80), '|', d.url.slice(0, 80)));
 
