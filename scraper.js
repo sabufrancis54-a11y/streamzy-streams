@@ -464,98 +464,98 @@ async function resolvePixeldrain(url, found) {
   console.log('[pixeldrain] resolved:', id, 'size:', sizeLabel || 'unknown');
 }
 
+function rot13(str) {
+  return str.replace(/[a-zA-Z]/g, (c) => {
+    const base = c <= 'Z' ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - base + 13) % 26) + base);
+  });
+}
+
+function b64decode(s) {
+  try { return Buffer.from(s, 'base64').toString('utf8'); } catch { return ''; }
+}
+
 async function resolveHubCloud(url, found, responseHosts) {
   const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
   const headers = { 'User-Agent': UA, 'Referer': url };
-
   try { responseHosts.add(new URL(url).hostname); } catch (_) {}
   console.log('[hubcloud] starting:', url.slice(0, 100));
 
+  // Step 1: HubCloud domain swap (common in HDHub bypass)
+  let current = url.replace('hubcloud.ink', 'hubcloud.dad').replace('hubcloud.cx', 'hubcloud.dad');
   let html = '';
   try {
-    const r = await http.get(url);
+    const r = await axios.get(current, { headers, timeout: 15000, validateStatus: () => true });
     html = String(r.data || '');
-  } catch (e) {
-    console.log('[hubcloud] landing fetch failed:', e.message);
-    return;
-  }
+  } catch (e) { console.log('[hubcloud] landing failed:', e.message); return; }
 
-  // Step 1: find intermediate generator URL (gamerxyt.com/hubcloud.php?...)
-  let intermediate = null;
-  const gamerMatch = html.match(/https?:\/\/gamerxyt\.com\/hubcloud\.php\?[^"'\s<>]+/i);
-  if (gamerMatch) intermediate = gamerMatch[0];
+  // Step 2: Extract gadgetsweb/gamerxyt intermediate link
+  let intermediate = html.match(/https?:\/\/gadgetsweb\.xyz\/\?id=[^"'\s<>]+/i)?.[0]
+    || html.match(/https?:\/\/gamerxyt\.com\/hubcloud\.php\?[^"'\s<>]+/i)?.[0];
 
   if (!intermediate) {
-    // fallback: look for any /download or /drive link
     const $ = cheerio.load(html);
     const dl = $('a[href*="/download"], a[href*="/drive/"]').first().attr('href');
     if (dl) intermediate = absoluteUrl(url, dl);
   }
+  if (!intermediate) { console.log('[hubcloud] no intermediate'); return; }
 
-  if (!intermediate) {
-    console.log('[hubcloud] no intermediate link found');
-    return;
-  }
-
-  console.log('[hubcloud] intermediate:', intermediate.slice(0, 100));
-
-  // Step 2: fetch intermediate with Referer = landing URL
-  let intermediateHtml = '';
+  // Step 3: Fetch intermediate and extract the token
+  let interHtml = '';
   try {
-    const r = await http.get(intermediate, { headers: { ...headers, Referer: url } });
-    intermediateHtml = String(r.data || '');
-  } catch (e) {
-    console.log('[hubcloud] intermediate fetch failed:', e.message);
-    return;
+    const r = await axios.get(intermediate, { headers: { ...headers, Referer: current }, timeout: 15000, validateStatus: () => true });
+    interHtml = String(r.data || '');
+  } catch (e) { console.log('[hubcloud] intermediate failed:', e.message); return; }
+
+  // Step 4: Token decryption — the HDHub core (B64 -> ROT13 -> B64 -> JSON)
+  let decodedUrl = null;
+  const tokenMatch = interHtml.match(/"(?:data|token|url)"\s*:\s*"([A-Za-z0-9+/=]{20,})"/);
+  if (tokenMatch) {
+    let token = tokenMatch[1];
+    for (let i = 0; i < 3; i++) {
+      const d = b64decode(token);
+      if (!d) break;
+      token = d;
+      const r13 = rot13(token);
+      if (/https?:\/\//.test(r13)) { decodedUrl = r13.match(/https?:\/\/[^"'\s<>]+/)?.[0]; break; }
+      if (/https?:\/\//.test(token)) { decodedUrl = token.match(/https?:\/\/[^"'\s<>]+/)?.[0]; break; }
+    }
   }
 
-  // Step 3: parse mirror links (FSLv2, FSL Server, BuzzServer, 10Gbps Server)
-  const $i = cheerio.load(intermediateHtml);
+  // Step 5: Also scan HTML directly for video URLs
+  const directUrls = collectUrls(interHtml);
+  for (const u of directUrls) {
+    if (!SOCIAL_HOST_RE.test(u) && !found.has(u)) {
+      addDirect(found, u, { host: parseHost(u), viaContentType: true, sourceSite: 'HubCloud' });
+      console.log('[hubcloud] captured html:', u.slice(0, 120));
+    }
+  }
+
+  // Step 6: Follow /download redirects on mirrors
+  const $i = cheerio.load(interHtml);
   const mirrors = [];
   $i('a[href]').each((_, el) => {
     const href = $i(el).attr('href') || '';
-    const text = ($i(el).text() || '').toLowerCase();
-    if (/download|fsl|buzz|10gbps|server/i.test(text) || /\.(mkv|mp4|m3u8|zip|rar)/i.test(href)) {
+    if (/download|fsl|buzz|10gbps|server/i.test($i(el).text() || '') || /\.(mkv|mp4|m3u8)/i.test(href)) {
       const abs = absoluteUrl(intermediate, href);
-      if (abs) mirrors.push({ url: abs, label: text.trim() });
+      if (abs) mirrors.push(abs);
     }
   });
 
-  console.log('[hubcloud] mirrors found:', mirrors.length);
-
-  // Step 4: for each mirror, follow /download redirect
   for (const mirror of mirrors.slice(0, 5)) {
     try {
-      const finalRes = await axios.get(mirror.url, {
-        headers: { ...headers, Referer: intermediate },
-        timeout: 15000,
-        maxRedirects: 0,
-        validateStatus: () => true,
-      });
-
-      const location = finalRes.headers['location'];
-      if (location && /^https?:\/\//.test(location)) {
-        const finalUrl = location;
-        if (!found.has(finalUrl)) {
-          addDirect(found, finalUrl, {
-            host: parseHost(finalUrl),
-            viaContentType: true,
-            sourceSite: 'HubCloud',
-          });
-          console.log('[hubcloud] captured:', finalUrl.slice(0, 120));
-        }
+      const res = await axios.get(mirror, { headers: { ...headers, Referer: intermediate }, timeout: 15000, maxRedirects: 0, validateStatus: () => true });
+      const loc = res.headers['location'];
+      if (loc && /^https?:\/\//.test(loc) && !found.has(loc)) {
+        addDirect(found, loc, { host: parseHost(loc), viaContentType: true, sourceSite: 'HubCloud' });
+        console.log('[hubcloud] captured redirect:', loc.slice(0, 120));
       }
-    } catch (e) {
-      // ignore per-mirror failures
-    }
+    } catch (_) {}
   }
 
-  // Fallback: scan HTML for direct video URLs
-  for (const u of collectUrls(intermediateHtml)) {
-    if (!SOCIAL_HOST_RE.test(u) && !found.has(u)) {
-      addDirect(found, u, { host: parseHost(u), viaContentType: true });
-      console.log('[hubcloud] captured from html:', u.slice(0, 120));
-    }
+  if (decodedUrl && !found.has(decodedUrl)) {
+    addDirect(found, decodedUrl, { host: parseHost(decodedUrl), viaContentType: true, sourceSite: 'HubCloud' });
+    console.log('[hubcloud] captured decoded token:', decodedUrl.slice(0, 120));
   }
 }
 

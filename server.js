@@ -181,18 +181,29 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     console.error('[cross] source', sourceSite.id, err.message);
   }
 
-  const query = titleQueryFromUrl(pageUrl);
-  if (query) {
-    const others = sites.filter((s) => s.id !== sourceSite.id);
-    await Promise.all(
-      others.map(async (other) => {
-        try {
-          const items = await searchSite(other, query);
-          const match = pickBestMatch(items, query);
-          if (!match) {
-            console.log('[cross] no match on ' + other.id + ' for: ' + query);
-            return;
-          }
+ const query = titleQueryFromUrl(pageUrl);
+if (query) {
+  const queryVariants = [...new Set([
+    query,
+    query.split(' ').slice(0, 2).join(' '),
+    query.split(' ')[0],
+  ].filter(Boolean))];
+  const others = sites.filter((s) => s.id !== sourceSite.id);
+  await Promise.all(
+    others.map(async (other) => {
+      try {
+        let items = [];
+        let usedQuery = query;
+        for (const qv of queryVariants) {
+          items = await searchSite(other, qv);
+          if (items.length > 0) { usedQuery = qv; break; }
+        }
+        const match = pickBestMatch(items, usedQuery);
+        if (!match) {
+          console.log('[cross] no match on ' + other.id + ' for: ' + query);
+          return;
+        }
+        // ... rest of extraction unchanged
           const { streams } = await extractStreams(match.pageUrl, other);
           for (const s of streams) out.push(Object.assign({}, s, { sourceSite: s.sourceSite || other.name }));
           console.log('[cross] ' + other.id + ' matched "' + match.title + '" -> ' + streams.length + ' streams');
