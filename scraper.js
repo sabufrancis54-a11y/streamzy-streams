@@ -16,8 +16,8 @@ const CHROME_PATH = process.env.CHROME_PATH || (os.platform() === 'win32' ? 'C:/
 const PROFILE_DIR = path.join(__dirname, '.chrome-profile');
 
 const IS_VISIBLE = process.env.HEADLESS === 'false';
-const INITIAL_WAIT_MS = IS_VISIBLE ? Number(process.env.INITIAL_WAIT_MS || 30000) : 2500;
-const POST_CLICK_WAIT_MS = IS_VISIBLE ? 8000 : 3500;
+const INITIAL_WAIT_MS = IS_VISIBLE ? Number(process.env.INITIAL_WAIT_MS || 30000) : 6000;
+const POST_CLICK_WAIT_MS = IS_VISIBLE ? 8000 : 5000;
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -71,7 +71,7 @@ _browser = await puppeteer.launch(launchOpts);
 
 async function closeBrowser() {
   if (_browser) {
-    try { await browser.close(); } catch (_) {}
+    try { await _browser.close(); } catch (_) {}
     _browser = null;
   }
 }
@@ -127,11 +127,11 @@ function collectUrls(html) {
     let m;
     while ((m = re.exec(html)) !== null) out.add(m[0].replace(/&amp;/g, '&'));
   }
-  const escRe = /"(?:file|src|url|source|stream|link|video_url|videoUrl|hls|hls_url|download)"\s*:\s*"(https?:\\?\/\\?\/[^"]+?)"/gi;
+   const escRe = /"(file|src|url|source|stream|link|video_url|videoUrl|hls|hls_url|hlsUrl|playlist|manifest|contentUrl|download|videoLink)"\s*:\s*"(https?:\\?\/\\?\/[^"]+?)"/gi;
   let em;
   while ((em = escRe.exec(html)) !== null) {
     const u = em[1].replace(/\\\//g, '/');
-    if (VIDEO_EXT_RE.test(u)) out.add(u);
+     if (VIDEO_EXT_RE.test(u) || /hls|manifest|playlist|video/i.test(em[1])) out.add(u);
   }
   return [...out];
 }
@@ -432,32 +432,71 @@ async function resolveViaBrowserClicks(url, found, responseHosts) {
   console.log('[browser] opening', hostname);
 
   await withPage(async (page) => {
-    page.on('response', (resp) => {
-      const u = resp.url();
-      if (u.startsWith('blob:') || u.startsWith('data:')) return;
-      try { responseHosts.add(new URL(u).hostname); } catch (_) {}
-      if (/challenges\.cloudflare\.com|turnstile|cf-chl/i.test(u)) {
-        console.log('[browser] CLOUDFLARE CHALLENGE on ' + hostname);
-      }
-      const ct = (resp.headers()['content-type'] || '').toLowerCase();
-      const isHls = /\.m3u8/i.test(u) || ct.includes('mpegurl');
-      const isVideoCt = ct.startsWith('video/') || ct.includes('octet-stream');
-      const isStatic = isStaticAsset(u);
+      page.on('response', async (resp) => {
+      try {
+        const u = resp.url();
+        const ct = (resp.headers()['content-type'] || '').toLowerCase();
+        if (u.startsWith('blob:') || u.startsWith('data:')) {
+          console.log('[NET] blob/data:', u.slice(0, 120));
+          return;
+        }
+        try { responseHosts.add(new URL(u).hostname); } catch (_) {}
+        console.log('[NET]', resp.status(), ct.split(';')[0], u.slice(0, 150));
 
-      if (isHls) {
-        addDirect(found, u, { host: hostname, viaContentType: true });
-        console.log('[browser] captured HLS:', u.slice(0, 100));
-      } else if (isVideoCt && !isStatic) {
-        addDirect(found, u, { host: hostname, viaContentType: true });
-        console.log('[browser] captured video:', u.slice(0, 100));
-      }
+        if (/challenges\.cloudflare\.com|turnstile|cf-chl/i.test(u)) {
+          console.log('[browser] CLOUDFLARE CHALLENGE on ' + hostname);
+        }
+
+        const isHls = /\.m3u8/i.test(u) || ct.includes('mpegurl');
+        const isDash = /\.mpd/i.test(u) || ct.includes('dash+xml');
+        const isVideoCt = ct.startsWith('video/') || ct.includes('octet-stream');
+        const isStatic = isStaticAsset(u);
+
+        if (isHls || isDash) {
+          addDirect(found, u, { host: hostname, viaContentType: true });
+          console.log('[browser] captured HLS/DASH:', u.slice(0, 120));
+          return;
+        }
+        if (isVideoCt && !isStatic) {
+          addDirect(found, u, { host: hostname, viaContentType: true });
+          console.log('[browser] captured video:', u.slice(0, 120));
+          return;
+        }
+
+        if (ct.includes('json')) {
+          const body = await resp.text().catch(() => '');
+          if (body && body.length < 200000) {
+            for (const vu of collectUrls(body)) {
+              if (!SOCIAL_HOST_RE.test(vu)) {
+                addDirect(found, vu, { host: hostname, viaContentType: true });
+                console.log('[browser] captured from JSON:', vu.slice(0, 120));
+              }
+            }
+          }
+          return;
+        }
+
+        if (ct.includes('html')) {
+          const body = await resp.text().catch(() => '');
+          if (body && body.length < 500000) {
+            for (const vu of collectUrls(body)) {
+              if (!SOCIAL_HOST_RE.test(vu)) {
+                addDirect(found, vu, { host: hostname, viaContentType: true });
+                console.log('[browser] captured from HTML:', vu.slice(0, 120));
+              }
+            }
+          }
+        }
+      } catch (_) {}
     });
-
-    page.on('request', (req) => {
+     page.on('request', (req) => {
       const u = req.url();
       if (u.startsWith('blob:') || u.startsWith('data:')) return;
       if (isStaticAsset(u)) return;
-      if (VIDEO_EXT_RE.test(u) && !found.has(u)) addDirect(found, u, { host: hostname });
+      if (/(\.(m3u8|mpd|mp4|m4v|webm|mkv|mov)(\?|\/|&|$))/i.test(u) && !found.has(u)) {
+        addDirect(found, u, { host: hostname });
+        console.log('[browser] request video URL:', u.slice(0, 120));
+      }
     });
 
     try {
@@ -467,7 +506,7 @@ async function resolveViaBrowserClicks(url, found, responseHosts) {
       return;
     }
 
-    if (IS_VISIBLE) console.log('[browser] WAITING ' + INITIAL_WAIT_MS + 'ms on ' + hostname + ' — solve Cloudflare NOW if shown');
+    if (IS_VISIBLE) console.log('[browser] WAITING ' + INITIAL_WAIT_MS + 'ms on ' + hostname + ' â€” solve Cloudflare NOW if shown');
     await new Promise((r) => setTimeout(r, INITIAL_WAIT_MS));
 
     if (IS_VISIBLE) {
@@ -508,26 +547,42 @@ for (let round = 0; round < 4; round++) {
   await new Promise((r) => setTimeout(r, clicked > 0 ? POST_CLICK_WAIT_MS : 2500));
 }
 
-    const domVids = await page.evaluate(() => {
-      const out = [];
-      document.querySelectorAll('video[src], source[src]').forEach((el) => {
-        const s = el.getAttribute('src');
-        if (s && !s.startsWith('blob:')) out.push(s);
+     const pageInfo = await page.evaluate(() => {
+      const out = { srcs: [], currentSrcs: [], scripts: [] };
+      document.querySelectorAll('video').forEach((v) => {
+        if (v.src) out.srcs.push(v.src);
+        if (v.currentSrc) out.currentSrcs.push(v.currentSrc);
+        v.querySelectorAll('source').forEach((s) => { if (s.src) out.srcs.push(s.src); });
       });
       document.querySelectorAll('script').forEach((sc) => {
         const t = sc.textContent || '';
-        const re = /https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4|mkv|m4v|webm)(?:\?[^\s"'<>\\]*)?/g;
-        let m;
-        while ((m = re.exec(t)) !== null) out.push(m[0]);
+        if (t.length > 30) out.scripts.push(t);
       });
       return out;
-    }).catch(() => []);
+    }).catch(() => ({ srcs: [], currentSrcs: [], scripts: [] }));
 
-    for (const v of domVids) {
+    for (const s of pageInfo.currentSrcs) {
+      console.log('[browser] video.currentSrc:', s.slice(0, 120));
+    }
+    for (const v of pageInfo.srcs) {
+      if (v.startsWith('blob:') || v.startsWith('data:')) continue;
       const abs = absoluteUrl(url, v);
       if (abs && VIDEO_EXT_RE.test(abs) && !found.has(abs)) {
         addDirect(found, abs, { host: hostname });
-        console.log('[browser] DOM video:', abs.slice(0, 100));
+        console.log('[browser] DOM video.src:', abs.slice(0, 120));
+      }
+    }
+    for (const u2 of collectUrls(pageInfo.scripts.join('\n'))) {
+      if (!SOCIAL_HOST_RE.test(u2) && !found.has(u2)) {
+        addDirect(found, u2, { host: hostname });
+        console.log('[browser] DOM script URL:', u2.slice(0, 120));
+      }
+    }
+    const fullHtml = await page.content();
+    for (const u3 of collectUrls(fullHtml)) {
+      if (!SOCIAL_HOST_RE.test(u3) && !found.has(u3)) {
+        addDirect(found, u3, { host: hostname });
+        console.log('[browser] DOM full-html URL:', u3.slice(0, 120));
       }
     }
   });
@@ -657,7 +712,7 @@ if (/\/login|\/signin|\/sign-in|\/auth|\/account|\/premium|\/register/i.test(fin
 
 const ct = (res.headers['content-type'] || '').toLowerCase();
 
-      // octet-stream or video/* — add if not static, skip entirely if static (fonts etc.)
+      // octet-stream or video/* â€” add if not static, skip entirely if static (fonts etc.)
       if (ct.startsWith('video/') || ct.includes('octet-stream')) {
         if (!isStaticAsset(finalUrl)) {
           if (found.size === beforeSize) addDirect(found, finalUrl, { host: parseHost(finalUrl), viaContentType: true });
@@ -751,9 +806,9 @@ async function collectDownloadLinksViaPuppeteer(pageUrl) {
   return out.slice(0, 20);
 }
 
-async function extractStreams(pageUrl, site) {
+async function extractStreams(pageUrl, site, forceFresh) {
   const key = 'streams:' + pageUrl;
-  return cached(key, async () => {
+  const run = async () => {
     console.log('[extract] starting for', pageUrl.slice(0, 100));
     const found = new Map();
     const responseHosts = new Set();
@@ -782,7 +837,7 @@ async function extractStreams(pageUrl, site) {
 
     let dls = collectDownloadLinks(movieHtml, pageUrl);
 if (dls.length === 0) {
-  console.log('[extract] static HTML has 0 download links — loading movie page in puppeteer');
+  console.log('[extract] static HTML has 0 download links â€” loading movie page in puppeteer');
   dls = await collectDownloadLinksViaPuppeteer(pageUrl);
 }
     console.log('[extract] download links found:', dls.length);
@@ -866,9 +921,11 @@ if (dls.length === 0) {
 
     const directCount = streams.filter((s) => s.url).length;
     const extCount = streams.filter((s) => s.externalUrl).length;
-    console.log('[extract] done — direct:', directCount, 'external:', extCount);
-    return { streams, responseHosts: [...responseHosts] };
-  });
+    console.log('[extract] done â€” direct:', directCount, 'external:', extCount);
+     return { streams, responseHosts: [...responseHosts] };
+  };
+  if (forceFresh) return run();
+  return cached(key, run);
 }
 
 module.exports = {

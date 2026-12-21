@@ -46,7 +46,7 @@ const manifest = {
   id: 'org.stremio.streamzy',
   version: '3.4.0',
   name: 'Streamzy Streams',
-  description: 'Streams from MalluMV + DVDPlay — quality sorted, posters included.',
+  description: 'Streams from MalluMV + DVDPlay â€” quality sorted, posters included.',
   logo: 'https://upload.wikimedia.org/wikipedia/commons/1/18/Play_icon.svg',
   resources: ['catalog', 'meta', 'stream'],
   types: ['movie'],
@@ -64,7 +64,7 @@ const manifest = {
 
 app.get('/manifest.json', (_req, res) => res.json(manifest));
 
-// FIXED: split on & FIRST, then decode each value — handles "Tom & Jerry"
+// FIXED: split on & FIRST, then decode each value â€” handles "Tom & Jerry"
 function parseExtra(extraStr) {
   const out = {};
   if (!extraStr) return out;
@@ -217,7 +217,7 @@ function buildTitleLine(s) {
   if (s.sourceSite) parts.push(s.sourceSite);
   if (s.size) parts.push(s.size);
   if (s.host) parts.push(s.host);
-  return parts.join(' • ') || 'Stream';
+  return parts.join(' â€¢ ') || 'Stream';
 }
 
 app.get('/stream/:type/:id.json', async (req, res) => {
@@ -247,13 +247,13 @@ for (const s of sorted) {
   const isHls = /\.m3u8/i.test(s.url);
   streams.push({
     name: qBadge,
-    title: titleLine + (isHls ? ' • HLS' : ''),
+    title: titleLine + (isHls ? ' â€¢ HLS' : ''),
     url: s.url,
     behaviorHints: { notWebReady: isHls },
   });
   streams.push({
     name: qBadge + ' PROXY',
-    title: titleLine + ' • proxy' + (isHls ? ' • HLS' : ''),
+    title: titleLine + ' â€¢ proxy' + (isHls ? ' â€¢ HLS' : ''),
     url: baseUrl + '/proxy?url=' + encodeURIComponent(s.url),
     behaviorHints: { notWebReady: isHls },
   });
@@ -414,7 +414,7 @@ app.get('/debug/extract', async (req, res) => {
   const pageUrl = req.query.url;
   if (!pageUrl) return res.status(400).json({ error: 'missing url param' });
   try {
-    const { streams, responseHosts } = await extractStreams(pageUrl, site);
+    const { streams, responseHosts } = await extractStreams(pageUrl, site, req.query.fresh === '1');
     const sorted = sortStreams(streams);
     res.json({ site: site.id, pageUrl, streamCount: sorted.length, streams: sorted, responseHosts });
   } catch (err) {
@@ -438,7 +438,7 @@ app.get('/debug/cross', async (req, res) => {
 app.get('/', (req, res) => {
   const base = req.protocol + '://' + req.get('host');
   res.type('text/plain').send(
-    'Streamzy Streams — Stremio addon (v3.4)\n\n' +
+    'Streamzy Streams â€” Stremio addon (v3.4)\n\n' +
     'Install URL:\n  ' + base + '/manifest.json\n'
   );
 });
