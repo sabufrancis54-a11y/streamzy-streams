@@ -9,7 +9,15 @@ const cheerio = require('cheerio');
 
 const sites = require('./sites');
 const resolver = require('./resolver');
-const { searchSite, extractStreams, closeBrowser, clearCache, http } = require('./scraper');
+const {
+  searchSite,
+  extractStreams,
+  closeBrowser,
+  clearCache,
+  cleanTitle,
+  isBlockedUrl,
+  http,
+} = require('./scraper');
 
 const app = express();
 app.use(cors());
@@ -23,6 +31,7 @@ app.use((req, _res, next) => {
 const PORT = Number(process.env.PORT) || 7000;
 const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
 const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === '1';
+const IN_APP_ONLY = process.env.IN_APP_ONLY !== '0';
 
 const LOGO_CANDIDATES = [
   path.join(__dirname, 'logo.png'),
@@ -87,7 +96,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '3.7.0',
+    version: '3.7.1',
     name: 'Streamzy Streams',
     description: 'Movies & series streams from MalluMV and DVDPlay.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -163,19 +172,6 @@ function sanitizePoster(poster, baseUrl, logoUrl) {
   return u;
 }
 
-function titleFromPageUrl(pageUrl) {
-  try {
-    const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
-    return seg
-      .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
-      .replace(/[-_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim() || 'Untitled';
-  } catch (_) {
-    return 'Untitled';
-  }
-}
-
 function looksLikeSeries(item) {
   const txt = `${item.title || ''} ${item.pageUrl || ''}`;
   return /\b(season|s\d{1,2}|ep\.?\s*\d+|episode|series|web\s*series|tv\s*show|complete)\b/i.test(txt);
@@ -203,11 +199,12 @@ async function catalogHandler(req, res) {
     const pool = filtered.length ? filtered : rawItems;
 
     const metas = pool.slice(skip, skip + 30).map((it) => {
+      const name = cleanTitle(it.title, it.pageUrl);
       const poster = sanitizePoster(it.poster, baseUrl, logoUrl);
       return {
         id: `${site.id}:${Buffer.from(it.pageUrl).toString('base64url')}`,
         type,
-        name: it.title || titleFromPageUrl(it.pageUrl),
+        name,
         ...(poster ? { poster } : {}),
         description: `${site.name} (${type})`,
       };
@@ -237,14 +234,28 @@ app.get('/meta/:type/:id.json', async (req, res) => {
     const pageUrl = Buffer.from(raw.slice(sep + 1), 'base64url').toString('utf8');
     const baseUrl = getBaseUrl(req);
     const logoUrl = buildManifest(baseUrl).logo;
-    const title = titleFromPageUrl(pageUrl);
 
-    let poster = USE_LOGO_AS_POSTER_FALLBACK ? logoUrl : undefined;
+    let title = cleanTitle('', pageUrl);
+    let poster = sanitizePoster('', baseUrl, logoUrl);
+
     try {
       const r = await http.get(pageUrl);
       const $ = cheerio.load(String(r.data || ''));
-      const og = $('meta[property="og:image"]').attr('content') || $('meta[name="twitter:image"]').attr('content') || '';
-      const img = $('article img, .post img, .entry-content img, img').first().attr('data-src') || $('article img, .post img, .entry-content img, img').first().attr('src') || '';
+      const rawHeading =
+        $('h1, .entry-title, .post-title, .movie-title').first().text() ||
+        $('meta[property="og:title"]').attr('content') ||
+        $('title').first().text() ||
+        '';
+      title = cleanTitle(rawHeading.replace(/\s*[-|–]\s*(MalluMV|DVDPlay).*$/i, ''), pageUrl);
+
+      const og =
+        $('meta[property="og:image"]').attr('content') ||
+        $('meta[name="twitter:image"]').attr('content') ||
+        '';
+      const img =
+        $('article img, .post img, .entry-content img, img').first().attr('data-src') ||
+        $('article img, .post img, .entry-content img, img').first().attr('src') ||
+        '';
       poster = sanitizePoster(og || img, pageUrl, poster) || poster;
     } catch (_) {}
 
@@ -373,7 +384,7 @@ async function extractFromImdbId(imdbId, type) {
 }
 
 function isPlayableMediaUrl(u) {
-  if (!u || typeof u !== 'string') return false;
+  if (!u || typeof u !== 'string' || isBlockedUrl(u)) return false;
   if (/^https?:\/\/[^/]*drive\.google\.com\/file\/d\//i.test(u)) return false;
   if (/^https?:\/\/(www\.)?gofile\.io\/d\//i.test(u)) return false;
   return (
@@ -401,7 +412,7 @@ function buildStreamObjects(s, baseUrl) {
     s.host,
   ].filter(Boolean);
 
-  const header = s.releaseTitle || `${sourceName} ${mirrorTag}`.trim();
+  const header = cleanTitle(s.releaseTitle || `${sourceName} ${mirrorTag}`, '');
   const detailLine = pills.join(' • ');
   const bingeGroup = `streamzy-${sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${q.toLowerCase()}`;
 
@@ -412,25 +423,27 @@ function buildStreamObjects(s, baseUrl) {
     return [
       {
         name: `${sourceName} • ${q}`,
-        title: `${header}\n${detailLine}\nDirect stream`,
+        title: `${header}\n${detailLine}\nIn-App Direct`,
         url: s.url,
         behaviorHints: hints,
       },
       {
         name: `${sourceName} PROXY • ${q}`,
-        title: `${header}\n${detailLine}\nProxied stream`,
+        title: `${header}\n${detailLine}\nIn-App Proxy`,
         url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
         behaviorHints: hints,
       },
     ];
   }
 
+  if (IN_APP_ONLY) return [];
+
   const extTarget = s.externalUrl || s.url;
-  if (extTarget) {
+  if (extTarget && !isBlockedUrl(extTarget)) {
     return [
       {
         name: `${sourceName} EXT • ${q}`,
-        title: `${header}\n${detailLine}\nExternal mirror/locker`,
+        title: `${header}\n${detailLine}\nExternal Mirror`,
         externalUrl: extTarget,
         behaviorHints: { bingeGroup },
       },
@@ -496,7 +509,7 @@ function hostMatches(hostname, allowedSet) {
 
 app.get('/proxy', async (req, res) => {
   const target = req.query.url;
-  if (!target || typeof target !== 'string') return res.status(400).send('Missing url');
+  if (!target || typeof target !== 'string' || isBlockedUrl(target)) return res.status(400).send('Invalid url');
   let u;
   try { u = new URL(target); } catch (_) { return res.status(400).send('Invalid url'); }
   const allowed = await getAllowedHosts();
@@ -535,7 +548,7 @@ app.get('/debug/links', async (req, res) => {
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href');
       const text = $(el).text().replace(/\s+/g, ' ').trim();
-      if (href && (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch/i.test(href))) {
+      if (href && !isBlockedUrl(href) && (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch/i.test(href))) {
         links.push({ text: text.slice(0, 120), href });
       }
     });
@@ -560,7 +573,7 @@ app.get('/debug/clearcache', (_req, res) => {
 
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
-  res.type('text/plain').send(`Streamzy Streams v3.7\nInstall: ${baseUrl}/manifest.json\n`);
+  res.type('text/plain').send(`Streamzy Streams v3.7.1\nInstall: ${baseUrl}/manifest.json\n`);
 });
 
 app.use((_req, res) => res.status(404).send('Not found'));

@@ -19,8 +19,10 @@ const http = axios.create({
 });
 
 const VIDEO_EXT_RE = /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(\?|#|$)/i;
-const SOCIAL_HOST_RE = /(?:^|\.)(?:facebook\.com|twitter\.com|x\.com|instagram\.com|t\.me|telegram\.me|whatsapp\.com|youtube\.com|youtu\.be|pinterest\.com|reddit\.com|discord\.gg)(?:\/|$)/i;
+const BLOCKED_URL_RE =
+  /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com)(?:\/|$|\?)|^(?:tg|whatsapp|intent|mailto|javascript):/i;
 const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|banner[-_]?ad|\.svg(\?|$))/i;
+const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
 
 const FILE_HOSTS =
   /hubcloud\.(one|cx|ink|dad|mov)|gdflix|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl/i;
@@ -35,6 +37,11 @@ function clearCache() {
   _streamCache.clear();
 }
 
+function isBlockedUrl(u) {
+  if (!u || typeof u !== 'string') return true;
+  return BLOCKED_URL_RE.test(u.trim());
+}
+
 let _browser = null;
 async function closeBrowser() {
   if (_browser && typeof _browser.close === 'function') {
@@ -46,9 +53,10 @@ async function closeBrowser() {
 function absoluteUrl(base, href) {
   if (!href) return null;
   const trimmed = String(href).trim();
-  if (!trimmed || trimmed.startsWith('javascript:') || trimmed.startsWith('mailto:') || trimmed === '#') return null;
+  if (!trimmed || isBlockedUrl(trimmed) || trimmed === '#') return null;
   try {
-    return new URL(trimmed, base).toString();
+    const abs = new URL(trimmed, base).toString();
+    return isBlockedUrl(abs) ? null : abs;
   } catch (_) {
     return null;
   }
@@ -58,6 +66,30 @@ function parseHost(u) {
   try { return new URL(u).hostname.replace(/^www\./i, ''); } catch (_) { return ''; }
 }
 
+function titleFromSlug(pageUrl) {
+  try {
+    const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
+    return seg
+      .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
+      .replace(/[-_]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'Untitled';
+  } catch (_) {
+    return 'Untitled';
+  }
+}
+
+function cleanTitle(rawTitle, pageUrl = '') {
+  const cleaned = String(rawTitle || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:download|watch\s+online|stream)\s*[-–:|]?\s*/i, '')
+    .trim();
+  if (!cleaned || cleaned.length < 2 || JUNK_TITLE_RE.test(cleaned)) {
+    return pageUrl ? titleFromSlug(pageUrl) : 'Streamzy Release';
+  }
+  return cleaned;
+}
+
 function extractPosterFromEl($, el, baseUrl) {
   const $el = $(el);
   const candidates = [];
@@ -65,9 +97,7 @@ function extractPosterFromEl($, el, baseUrl) {
   const pushCandidate = (raw) => {
     if (!raw || typeof raw !== 'string') return;
     let u = raw.trim();
-    if (u.includes(',')) {
-      u = u.split(',')[0].trim().split(/\s+/)[0];
-    }
+    if (u.includes(',')) u = u.split(',')[0].trim().split(/\s+/)[0];
     const bgMatch = u.match(/url\(["']?([^"')]+)["']?\)/i);
     if (bgMatch) u = bgMatch[1];
     if (!u || u.startsWith('data:')) return;
@@ -205,25 +235,40 @@ async function searchSite(site, query = '') {
 
       for (const el of pool) {
         const $el = $(el);
-        const anchor = $el.is('a') ? $el : $el.find('a[href]').first();
-        const href = anchor.attr('href');
-        const pageUrl = absoluteUrl(target, href);
+        let anchor = $el.is('a') ? $el : $el.find('h1 a, h2 a, h3 a, .entry-title a, .post-title a, .title a').first();
+        if (!anchor.length && !$el.is('a')) {
+          anchor = $el.find('a[href]').filter((_, a) => !JUNK_TITLE_RE.test($(a).text().trim())).first();
+        }
+        if (!anchor.length && !$el.is('a')) anchor = $el.find('a[href]').first();
+
+        const pageUrl = absoluteUrl(target, anchor.attr('href'));
         if (!pageUrl || seenUrls.has(pageUrl)) continue;
         if (/(category|tag|page|wp-login|telegram|dmca|privacy|contact|search)/i.test(new URL(pageUrl).pathname)) continue;
 
-        const title = (
+        const headingText =
+          $el.find('h1, h2, h3, .entry-title, .post-title, .movie-title, .title').first().text() ||
           anchor.attr('title') ||
-          $el.find('.title, .entry-title, h2, h3').first().text() ||
           anchor.text() ||
-          ''
-        ).replace(/\s+/g, ' ').trim();
-        if (!title || title.length < 2) continue;
-
+          '';
+        const title = cleanTitle(headingText, pageUrl);
         const poster = extractPosterFromEl($, el, target);
+
         seenUrls.add(pageUrl);
         items.push({ title, pageUrl, poster });
         if (items.length >= 60) break;
       }
+
+      const missingPoster = items.filter((it) => !it.poster).slice(0, 8);
+      await Promise.allSettled(missingPoster.map(async (it) => {
+        try {
+          const r = await http.get(it.pageUrl, { timeout: 7000 });
+          const p$ = cheerio.load(String(r.data || ''));
+          const og = p$('meta[property="og:image"]').attr('content') || p$('meta[name="twitter:image"]').attr('content') || '';
+          const abs = absoluteUrl(it.pageUrl, og);
+          if (abs && !BAD_POSTER_RE.test(abs)) it.poster = abs;
+        } catch (_) {}
+      }));
+
       if (items.length >= 15) break;
     } catch (_) {}
   }
@@ -238,7 +283,7 @@ function collectMediaUrlsFromText(text, baseUrl) {
   for (let raw of matches) {
     raw = raw.replace(/[,;]+$/, '');
     const abs = absoluteUrl(baseUrl, raw);
-    if (!abs || SOCIAL_HOST_RE.test(abs)) continue;
+    if (!abs) continue;
     if (VIDEO_EXT_RE.test(abs) || /workers\.dev|googleusercontent\.com|pixeldrain\.dev\/api\/file/i.test(abs)) {
       out.add(abs);
     }
@@ -247,7 +292,7 @@ function collectMediaUrlsFromText(text, baseUrl) {
 }
 
 function addDirect(found, url, meta = {}) {
-  if (!url || SOCIAL_HOST_RE.test(url)) return;
+  if (isBlockedUrl(url)) return;
   const key = `direct|${url}`;
   if (found.has(key)) return;
   found.set(key, {
@@ -263,7 +308,7 @@ function addDirect(found, url, meta = {}) {
 }
 
 function addExternal(found, externalUrl, meta = {}) {
-  if (!externalUrl || SOCIAL_HOST_RE.test(externalUrl)) return;
+  if (isBlockedUrl(externalUrl)) return;
   const key = `ext|${externalUrl}`;
   if (found.has(key)) return;
   found.set(key, {
@@ -280,15 +325,13 @@ function addExternal(found, externalUrl, meta = {}) {
 
 async function resolveViaBrowserless(url, found, responseHosts) {
   const token = process.env.BROWSERLESS_TOKEN;
-  if (!token) return;
+  if (!token || isBlockedUrl(url)) return;
   try {
     const endpoint = `https://chrome.browserless.io/content?token=${encodeURIComponent(token)}`;
     const r = await axios.post(endpoint, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 25000 });
     const html = String(r.data || '');
     try { responseHosts.add(new URL(url).hostname); } catch (_) {}
-    for (const u of collectMediaUrlsFromText(html, url)) {
-      addDirect(found, u, { host: parseHost(u) });
-    }
+    for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { host: parseHost(u) });
   } catch (_) {}
 }
 
@@ -296,6 +339,7 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
   try {
     const res = await http.get(url, { headers: { Referer: url } });
     const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
+    if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
     if (VIDEO_EXT_RE.test(finalUrl)) {
@@ -304,20 +348,17 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
     }
 
     const html = String(res.data || '');
-    const directUrls = collectMediaUrlsFromText(html, finalUrl);
-    for (const u of directUrls) {
-      addDirect(found, u, { ...meta, host: parseHost(u) });
-    }
+    for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
 
-    if (found.size === 0) {
+    if (![...found.values()].some((x) => x.url)) {
       const $ = cheerio.load(html);
       const nextLinks = [];
       $('a[href], button[data-href], iframe[src]').each((_, el) => {
         const href = $(el).attr('href') || $(el).attr('data-href') || $(el).attr('src') || '';
         const text = $(el).text() || '';
-        if (/download|server|cloud|hub|workers|pixeldrain|gofile|stream|watch/i.test(href + ' ' + text)) {
+        if (/download|server|cloud|hub|workers|pixeldrain|gofile|stream|watch/i.test(`${href} ${text}`)) {
           const abs = absoluteUrl(finalUrl, href);
-          if (abs && !SOCIAL_HOST_RE.test(abs)) nextLinks.push(abs);
+          if (abs) nextLinks.push(abs);
         }
       });
 
@@ -329,19 +370,16 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
         try {
           const r2 = await http.get(next, { headers: { Referer: finalUrl } });
           const f2 = (r2.request && r2.request.res && r2.request.res.responseUrl) || next;
+          if (isBlockedUrl(f2)) continue;
           try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
           if (VIDEO_EXT_RE.test(f2)) addDirect(found, f2, { ...meta, host: parseHost(f2) });
-          for (const u of collectMediaUrlsFromText(String(r2.data || ''), f2)) {
-            addDirect(found, u, { ...meta, host: parseHost(u) });
-          }
+          for (const u of collectMediaUrlsFromText(String(r2.data || ''), f2)) addDirect(found, u, { ...meta, host: parseHost(u) });
         } catch (_) {}
       }
     }
   } catch (_) {}
 
-  if (![...found.values()].some((x) => x.url)) {
-    await resolveViaBrowserless(url, found, responseHosts);
-  }
+  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts);
 }
 
 async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
@@ -349,6 +387,7 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
   try {
     const res = await http.get(url, { headers: { Referer: url } });
     const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
+    if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
     if (VIDEO_EXT_RE.test(finalUrl)) {
@@ -361,18 +400,16 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
     }
 
     const html = String(res.data || '');
-    for (const u of collectMediaUrlsFromText(html, finalUrl)) {
-      addDirect(found, u, { ...meta, host: parseHost(u) });
-    }
+    for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
 
     const $ = cheerio.load(html);
     const candidates = [];
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href') || '';
       const text = $(el).text() || '';
-      if (/hubcloud|gofile|pixeldrain|workers\.dev|drive\.google|instant|direct|download/i.test(href + ' ' + text)) {
+      if (/hubcloud|gofile|pixeldrain|workers\.dev|drive\.google|instant|direct|download/i.test(`${href} ${text}`)) {
         const abs = absoluteUrl(finalUrl, href);
-        if (abs && !SOCIAL_HOST_RE.test(abs)) candidates.push(abs);
+        if (abs) candidates.push(abs);
       }
     });
 
@@ -382,27 +419,20 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
     }
   } catch (_) {}
 
-  if (![...found.values()].some((x) => x.url)) {
-    await resolveViaBrowserless(url, found, responseHosts);
-  }
+  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts);
 }
 
 async function resolveVikingfile(url, found, responseHosts, meta = {}) {
   try {
     responseHosts.add(new URL(url).hostname);
     const res = await http.get(url, { headers: { Referer: url } });
-    const html = String(res.data || '');
-    for (const u of collectMediaUrlsFromText(html, url)) {
-      addDirect(found, u, { ...meta, host: parseHost(u) });
-    }
+    for (const u of collectMediaUrlsFromText(String(res.data || ''), url)) addDirect(found, u, { ...meta, host: parseHost(u) });
   } catch (_) {}
-  if (![...found.values()].some((x) => x.url)) {
-    await resolveViaBrowserless(url, found, responseHosts);
-  }
+  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts);
 }
 
 async function resolveDownload(url, found, responseHosts, meta = {}) {
-  if (!url || SOCIAL_HOST_RE.test(url)) return;
+  if (isBlockedUrl(url)) return;
   try { responseHosts.add(new URL(url).hostname); } catch (_) {}
 
   const beforeDirect = [...found.values()].filter((x) => x.url).length;
@@ -419,20 +449,16 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
     try {
       const res = await http.get(url, { headers: { Referer: url } });
       const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
-      try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
-      if (VIDEO_EXT_RE.test(finalUrl)) {
-        addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
-      }
-      for (const u of collectMediaUrlsFromText(String(res.data || ''), finalUrl)) {
-        addDirect(found, u, { ...meta, host: parseHost(u) });
+      if (!isBlockedUrl(finalUrl)) {
+        try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
+        if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
+        for (const u of collectMediaUrlsFromText(String(res.data || ''), finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
       }
     } catch (_) {}
   }
 
   const afterDirect = [...found.values()].filter((x) => x.url).length;
-  if (afterDirect === beforeDirect) {
-    addExternal(found, url, meta);
-  }
+  if (afterDirect === beforeDirect) addExternal(found, url, meta);
 }
 
 async function extractStreams(pageUrl, site) {
@@ -450,7 +476,10 @@ async function extractStreams(pageUrl, site) {
 
     const html = String(res.data || '');
     const $ = cheerio.load(html);
-    const pageTitle = ($('h1, .entry-title, .post-title, title').first().text() || '').replace(/\s+/g, ' ').trim();
+    const pageTitle = cleanTitle(
+      $('h1, .entry-title, .post-title, title').first().text().replace(/\s*[-|–]\s*(MalluMV|DVDPlay).*$/i, ''),
+      finalUrl
+    );
 
     const blocks = $('p, div, tr, li, .download-box, .links, .entry-content > *').toArray();
     const candidates = [];
@@ -464,7 +493,7 @@ async function extractStreams(pageUrl, site) {
 
       anchors.each((_, a) => {
         const href = absoluteUrl(finalUrl, $(a).attr('href'));
-        if (!href || SOCIAL_HOST_RE.test(href)) return;
+        if (!href) return;
         const label = $(a).text().replace(/\s+/g, ' ').trim();
         if (FILE_HOSTS.test(href) || VIDEO_EXT_RE.test(href) || /download|hubcloud|gdflix|vikingfile|gofile|pixeldrain|mirror|watch/i.test(`${href} ${label}`)) {
           candidates.push({
@@ -494,11 +523,7 @@ async function extractStreams(pageUrl, site) {
     }
   } catch (_) {}
 
-  const streams = [...found.values()].map((item) => ({
-    ...item,
-    sourceSite: site.name,
-  }));
-
+  const streams = [...found.values()].map((item) => ({ ...item, sourceSite: site.name }));
   const data = { streams, responseHosts: [...responseHosts] };
   _streamCache.set(cacheKey, { t: Date.now(), data });
   return data;
@@ -509,5 +534,7 @@ module.exports = {
   extractStreams,
   closeBrowser,
   clearCache,
+  cleanTitle,
+  isBlockedUrl,
   http,
 };
