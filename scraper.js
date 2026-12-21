@@ -50,6 +50,20 @@ function cached(key, fn) {
   });
 }
 
+
+// ── HubCloud failure circuit breaker ──
+const _hostFailures = new Map();
+function hostTooManyFailures(host) {
+  return (_hostFailures.get(host) || 0) >= 3;
+}
+function recordHostFailure(host) {
+  _hostFailures.set(host, (_hostFailures.get(host) || 0) + 1);
+  setTimeout(() => {
+    const cur = _hostFailures.get(host) || 0;
+    if (cur <= 1) _hostFailures.delete(host);
+    else _hostFailures.set(host, cur - 1);
+  }, 5 * 60 * 1000);
+}
 // ---------------------------------------------------------------------------
 // Browser pool
 // ---------------------------------------------------------------------------
@@ -479,16 +493,52 @@ function b64decode(s) {
 async function resolveHubCloud(url, found, responseHosts) {
   const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
   const headers = { 'User-Agent': UA, 'Referer': url };
-  try { responseHosts.add(new URL(url).hostname); } catch (_) {}
+  let hostname = 'unknown';
+  try { hostname = new URL(url).hostname; responseHosts.add(hostname); } catch (_) {}
   console.log('[hubcloud] starting:', url.slice(0, 100));
 
-  // Step 1: HubCloud domain swap (common in HDHub bypass)
+  // Circuit breaker: if this host failed 3+ times recently, skip it
+  if (hostTooManyFailures(hostname)) {
+    console.log('[hubcloud] circuit OPEN — skipping ' + hostname);
+    return;
+  }
+
+  // Hard timeout via AbortController — even DNS/TCP-connect hangs will be aborted
+  const hubGet = async (u, h, ms) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms || 10000);
+    try {
+      return await axios.get(u, {
+        headers: h,
+        timeout: ms || 10000,
+        validateStatus: () => true,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Step 1: HubCloud domain swap
   let current = url.replace('hubcloud.ink', 'hubcloud.dad').replace('hubcloud.cx', 'hubcloud.dad');
   let html = '';
   try {
-    const r = await axios.get(current, { headers, timeout: 15000, validateStatus: () => true });
+    const r = await hubGet(current, headers, 10000);
     html = String(r.data || '');
-  } catch (e) { console.log('[hubcloud] landing failed:', e.message); return; }
+  } catch (e) {
+    console.log('[hubcloud] landing failed:', e.message);
+    return;
+  }
+
+  // Sanity check: don't process giant responses
+  if (html.length > 500000) {
+    console.log('[hubcloud] response too large (' + html.length + ' chars), skipping');
+    return;
+  }
+  if (!html) {
+    console.log('[hubcloud] empty response from', current.slice(0, 100));
+    return;
+  }
 
   // Step 2: Extract gadgetsweb/gamerxyt intermediate link
   let intermediate = html.match(/https?:\/\/gadgetsweb\.xyz\/\?id=[^"'\s<>]+/i)?.[0]
@@ -499,16 +549,22 @@ async function resolveHubCloud(url, found, responseHosts) {
     const dl = $('a[href*="/download"], a[href*="/drive/"]').first().attr('href');
     if (dl) intermediate = absoluteUrl(url, dl);
   }
-  if (!intermediate) { console.log('[hubcloud] no intermediate'); return; }
+  if (!intermediate) {
+    console.log('[hubcloud] no intermediate link found in response');
+    return;
+  }
 
-  // Step 3: Fetch intermediate and extract the token
+  // Step 3: Fetch intermediate
   let interHtml = '';
   try {
-    const r = await axios.get(intermediate, { headers: { ...headers, Referer: current }, timeout: 15000, validateStatus: () => true });
+    const r = await hubGet(intermediate, { ...headers, Referer: current }, 10000);
     interHtml = String(r.data || '');
-  } catch (e) { console.log('[hubcloud] intermediate failed:', e.message); return; }
+  } catch (e) {
+    console.log('[hubcloud] intermediate failed:', e.message);
+    return;
+  }
 
-  // Step 4: Token decryption — the HDHub core (B64 -> ROT13 -> B64 -> JSON)
+  // Step 4: Token decode
   let decodedUrl = null;
   const tokenMatch = interHtml.match(/"(?:data|token|url)"\s*:\s*"([A-Za-z0-9+/=]{20,})"/);
   if (tokenMatch) {
@@ -523,16 +579,15 @@ async function resolveHubCloud(url, found, responseHosts) {
     }
   }
 
-  // Step 5: Also scan HTML directly for video URLs
-  const directUrls = collectUrls(interHtml);
-  for (const u of directUrls) {
+  // Step 5: Scan HTML directly
+  for (const u of collectUrls(interHtml)) {
     if (!SOCIAL_HOST_RE.test(u) && !found.has(u)) {
       addDirect(found, u, { host: parseHost(u), viaContentType: true, sourceSite: 'HubCloud' });
       console.log('[hubcloud] captured html:', u.slice(0, 120));
     }
   }
 
-  // Step 6: Follow /download redirects on mirrors
+  // Step 6: Follow mirror redirects
   const $i = cheerio.load(interHtml);
   const mirrors = [];
   $i('a[href]').each((_, el) => {
@@ -545,7 +600,7 @@ async function resolveHubCloud(url, found, responseHosts) {
 
   for (const mirror of mirrors.slice(0, 5)) {
     try {
-      const res = await axios.get(mirror, { headers: { ...headers, Referer: intermediate }, timeout: 15000, maxRedirects: 0, validateStatus: () => true });
+      const res = await hubGet(mirror, { ...headers, Referer: intermediate }, 8000);
       const loc = res.headers['location'];
       if (loc && /^https?:\/\//.test(loc) && !found.has(loc)) {
         addDirect(found, loc, { host: parseHost(loc), viaContentType: true, sourceSite: 'HubCloud' });
@@ -558,6 +613,8 @@ async function resolveHubCloud(url, found, responseHosts) {
     addDirect(found, decodedUrl, { host: parseHost(decodedUrl), viaContentType: true, sourceSite: 'HubCloud' });
     console.log('[hubcloud] captured decoded token:', decodedUrl.slice(0, 120));
   }
+
+  console.log('[hubcloud] done');
 }
 
 async function resolveViaBrowserClicks(url, found, responseHosts) {
