@@ -443,6 +443,38 @@ app.get('/', (req, res) => {
   );
 });
 
+app.get('/debug/dotflix', async (req, res) => {
+  const url = req.query.url;
+  if (!url) return res.status(400).json({ error: 'missing url' });
+  const axios = require('axios');
+  try {
+    const r = await axios.get(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Referer': 'https://mallumv.study/',
+      },
+      timeout: 15000,
+      validateStatus: () => true,
+    });
+    const html = String(r.data || '');
+    const m3u8 = [...html.matchAll(/https?:\/\/[^\s"'<>]+?\.m3u8[^\s"'<>]*/gi)].map(m => m[0]);
+    const mp4  = [...html.matchAll(/https?:\/\/[^\s"'<>]+?\.mp4[^\s"'<>]*/gi)].map(m => m[0]);
+    const mkv  = [...html.matchAll(/https?:\/\/[^\s"'<>]+?\.mkv[^\s"'<>]*/gi)].map(m => m[0]);
+    const iframes = [...html.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map(m => m[1]);
+    res.json({
+      status: r.status,
+      length: html.length,
+      m3u8: m3u8.slice(0, 5),
+      mp4: mp4.slice(0, 5),
+      mkv: mkv.slice(0, 5),
+      iframes: iframes.slice(0, 5),
+      snippet: html.slice(0, 800),
+    });
+  } catch (e) {
+    res.json({ error: e.message });
+  }
+});
+
 app.use((_req, res) => res.status(404).send('Not found'));
 
 const server = app.listen(PORT, '0.0.0.0', () => {
