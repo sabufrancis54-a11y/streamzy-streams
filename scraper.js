@@ -90,6 +90,51 @@ function cleanTitle(rawTitle, pageUrl = '') {
   return cleaned;
 }
 
+async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
+  if (!url || isBlockedUrl(url)) return { html: '', finalUrl: url };
+
+  try {
+    const res = await http.get(url);
+    const html = String(res.data || '');
+    const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
+    if (!isBlockedUrl(finalUrl) && html.length > 1500 && !/cf-browser-verification|just a moment/i.test(html)) {
+      return { html, finalUrl };
+    }
+  } catch (_) {}
+
+  const browserlessToken = process.env.BROWSERLESS_TOKEN;
+  if (browserlessToken) {
+    try {
+      const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
+      const r = await axios.post(
+        `${base}/content?token=${encodeURIComponent(browserlessToken)}`,
+        { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } },
+        { timeout: 25000 }
+      );
+      const html = String(r.data || '');
+      if (html) return { html, finalUrl: url };
+    } catch (_) {}
+  }
+
+  const beeKey = process.env.SCRAPINGBEE_API_KEY;
+  if (beeKey) {
+    try {
+      const r = await axios.get('https://app.scrapingbee.com/api/v1/', {
+        params: {
+          api_key: beeKey,
+          url,
+          render_js: renderJs ? 'true' : 'false',
+        },
+        timeout: 25000,
+      });
+      const html = String(r.data || '');
+      if (html) return { html, finalUrl: url };
+    } catch (_) {}
+  }
+
+  return { html: '', finalUrl: url };
+}
+
 function extractPosterFromEl($, el, baseUrl) {
   const $el = $(el);
   const candidates = [];
@@ -228,8 +273,8 @@ async function searchSite(site, query = '') {
 
   for (const target of candidateUrls.filter(Boolean)) {
     try {
-      const res = await http.get(target);
-      const $ = cheerio.load(String(res.data || ''));
+      const { html } = await fetchHtmlWithFallback(target, { renderJs: false });
+      const $ = cheerio.load(String(html || ''));
       const cards = $('article, .post, .item, .movie-item, .result-item, .entry, .thumb').toArray();
       const pool = cards.length ? cards : $('a[href]').toArray();
 
@@ -327,8 +372,12 @@ async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
   const token = process.env.BROWSERLESS_TOKEN;
   if (!token || isBlockedUrl(url)) return;
   try {
-    const endpoint = `https://chrome.browserless.io/content?token=${encodeURIComponent(token)}`;
-    const r = await axios.post(endpoint, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 25000 });
+    const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
+    const r = await axios.post(
+      `${base}/content?token=${encodeURIComponent(token)}`,
+      { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } },
+      { timeout: 25000 }
+    );
     const html = String(r.data || '');
     try { responseHosts.add(new URL(url).hostname); } catch (_) {}
     for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { ...meta, host: parseHost(u) });
@@ -337,8 +386,7 @@ async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
 
 async function resolveHubCloud(url, found, responseHosts, meta = {}) {
   try {
-    const res = await http.get(url, { headers: { Referer: url } });
-    const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
+    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: true });
     if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
@@ -347,7 +395,6 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
       return;
     }
 
-    const html = String(res.data || '');
     for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
 
     if (![...found.values()].some((x) => x.url)) {
@@ -368,12 +415,11 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
           continue;
         }
         try {
-          const r2 = await http.get(next, { headers: { Referer: finalUrl } });
-          const f2 = (r2.request && r2.request.res && r2.request.res.responseUrl) || next;
+          const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(next, { renderJs: true });
           if (isBlockedUrl(f2)) continue;
           try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
           if (VIDEO_EXT_RE.test(f2)) addDirect(found, f2, { ...meta, host: parseHost(f2) });
-          for (const u of collectMediaUrlsFromText(String(r2.data || ''), f2)) addDirect(found, u, { ...meta, host: parseHost(u) });
+          for (const u of collectMediaUrlsFromText(h2, f2)) addDirect(found, u, { ...meta, host: parseHost(u) });
         } catch (_) {}
       }
     }
@@ -385,8 +431,7 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
 async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
   if (depth > 2) return;
   try {
-    const res = await http.get(url, { headers: { Referer: url } });
-    const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
+    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: true });
     if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
@@ -399,7 +444,6 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
       return;
     }
 
-    const html = String(res.data || '');
     for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
 
     const $ = cheerio.load(html);
@@ -425,8 +469,8 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
 async function resolveVikingfile(url, found, responseHosts, meta = {}) {
   try {
     responseHosts.add(new URL(url).hostname);
-    const res = await http.get(url, { headers: { Referer: url } });
-    for (const u of collectMediaUrlsFromText(String(res.data || ''), url)) addDirect(found, u, { ...meta, host: parseHost(u) });
+    const { html } = await fetchHtmlWithFallback(url, { renderJs: true });
+    for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { ...meta, host: parseHost(u) });
   } catch (_) {}
   if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts, meta);
 }
@@ -447,12 +491,11 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
     addDirect(found, url, { ...meta, host: parseHost(url) });
   } else {
     try {
-      const res = await http.get(url, { headers: { Referer: url } });
-      const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || url;
+      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
       if (!isBlockedUrl(finalUrl)) {
         try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
         if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
-        for (const u of collectMediaUrlsFromText(String(res.data || ''), finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
+        for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
       }
     } catch (_) {}
   }
@@ -470,12 +513,10 @@ async function extractStreams(pageUrl, site) {
   const found = new Map();
 
   try {
-    const res = await http.get(pageUrl);
-    const finalUrl = (res.request && res.request.res && res.request.res.responseUrl) || pageUrl;
+    const { html, finalUrl } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
-    const html = String(res.data || '');
-    const $ = cheerio.load(html);
+    const $ = cheerio.load(String(html || ''));
     const pageTitle = cleanTitle(
       $('h1, .entry-title, .post-title, title').first().text().replace(/\s*[-|–]\s*(MalluMV|DVDPlay).*$/i, ''),
       finalUrl
@@ -512,11 +553,10 @@ async function extractStreams(pageUrl, site) {
 
     for (const sec of secondaryPages.slice(0, 4)) {
       try {
-        const r2 = await http.get(sec.href, { headers: { Referer: finalUrl } });
-        const f2 = (r2.request && r2.request.res && r2.request.res.responseUrl) || sec.href;
+        const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false });
         if (isBlockedUrl(f2)) continue;
         try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
-        const $$ = cheerio.load(String(r2.data || ''));
+        const $$ = cheerio.load(String(h2 || ''));
         $$('a[href], button[data-href], iframe[src]').each((_, el) => {
           const href = $$(el).attr('href') || $$(el).attr('data-href') || $$(el).attr('src') || '';
           const abs = absoluteUrl(f2, href);
@@ -525,7 +565,7 @@ async function extractStreams(pageUrl, site) {
             candidates.push({ href: abs, meta: sec.meta });
           }
         });
-        for (const u of collectMediaUrlsFromText(String(r2.data || ''), f2)) {
+        for (const u of collectMediaUrlsFromText(h2, f2)) {
           candidates.push({ href: u, meta: sec.meta });
         }
       } catch (_) {}
@@ -571,5 +611,6 @@ module.exports = {
   clearCache,
   cleanTitle,
   isBlockedUrl,
+  fetchHtmlWithFallback,
   http,
 };

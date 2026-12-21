@@ -16,6 +16,7 @@ const {
   clearCache,
   cleanTitle,
   isBlockedUrl,
+  fetchHtmlWithFallback,
   http,
 } = require('./scraper');
 
@@ -32,6 +33,29 @@ const PORT = Number(process.env.PORT) || 7000;
 const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
 const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === '1';
 const IN_APP_ONLY = process.env.IN_APP_ONLY !== '0';
+const BRIDGE_IN_APP_ONLY = process.env.BRIDGE_IN_APP_ONLY !== '0';
+
+const SITE_META = {
+  mallumv: {
+    name: 'MalluMV',
+    description:
+      'Malayalam & regional releases from MalluMV. In-app direct/proxy streams appear when unlocked; pair a debrid or bridge addon for locker-gated titles.',
+  },
+  dvdplay: {
+    name: 'DVDPlay',
+    description:
+      'Movies & series mirrors from DVDPlay. In-app direct/proxy streams appear when unlocked; pair a debrid or bridge addon for locker-gated titles.',
+  },
+};
+
+function getSiteName(site) {
+  return SITE_META[site.id]?.name || site.name;
+}
+
+function getSiteDescription(site, type) {
+  const base = SITE_META[site.id]?.description || `${site.name} releases.`;
+  return type ? `${base} (${type})` : base;
+}
 
 const LOGO_CANDIDATES = [
   path.join(__dirname, 'logo.png'),
@@ -74,10 +98,11 @@ function buildManifest(baseUrl) {
 
   const catalogs = [];
   for (const s of sites) {
+    const siteName = getSiteName(s);
     catalogs.push({
       type: 'movie',
       id: `scrape_${s.id}`,
-      name: s.name,
+      name: siteName,
       extra: [
         { name: 'search', isRequired: false },
         { name: 'skip', isRequired: false },
@@ -87,7 +112,7 @@ function buildManifest(baseUrl) {
     catalogs.push({
       type: 'series',
       id: `scrape_series_${s.id}`,
-      name: `${s.name} Series`,
+      name: `${siteName} Series`,
       extra: [
         { name: 'search', isRequired: false },
         { name: 'skip', isRequired: false },
@@ -98,9 +123,10 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '3.7.2',
+    version: '3.7.4',
     name: 'Streamzy Streams',
-    description: 'In-app movies & series streams from MalluMV and DVDPlay.',
+    description:
+      'In-app movies & series streams from MalluMV and DVDPlay. Blocks external/social redirects; pair a debrid or bridge addon for locker-gated titles.',
     ...(logoUrl ? { logo: logoUrl } : {}),
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'],
@@ -202,6 +228,9 @@ async function catalogHandler(req, res) {
       : rawItems.filter((it) => (type === 'series' ? looksLikeSeries(it) : !looksLikeSeries(it)));
     const pool = filtered.length ? filtered : rawItems;
 
+    const siteName = getSiteName(site);
+    const siteDesc = getSiteDescription(site, type);
+
     const metas = pool.slice(skip, skip + 30).map((it) => {
       const name = cleanTitle(it.title, it.pageUrl);
       const poster = sanitizePoster(it.poster, baseUrl, logoUrl);
@@ -210,7 +239,7 @@ async function catalogHandler(req, res) {
         type,
         name,
         ...(poster ? { poster } : {}),
-        description: `${site.name} (${type})`,
+        description: `${siteName} — ${siteDesc}`,
       };
     });
 
@@ -243,8 +272,8 @@ app.get('/meta/:type/:id.json', async (req, res) => {
     let poster = sanitizePoster('', baseUrl, logoUrl);
 
     try {
-      const r = await http.get(pageUrl);
-      const $ = cheerio.load(String(r.data || ''));
+      const { html } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+      const $ = cheerio.load(String(html || ''));
       const rawHeading =
         $('h1, .entry-title, .post-title, .movie-title').first().text() ||
         $('meta[property="og:title"]').attr('content') ||
@@ -268,7 +297,7 @@ app.get('/meta/:type/:id.json', async (req, res) => {
       type,
       name: title,
       ...(poster ? { poster } : {}),
-      description: `${site.name} ${type}`,
+      description: getSiteDescription(site, type),
     };
 
     if (type === 'series') {
@@ -337,10 +366,11 @@ function withTimeout(promise, ms) {
 
 async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
+  const sourceLabel = getSiteName(sourceSite);
   try {
     const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 25000);
     recordHosts(responseHosts);
-    streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceSite.name }));
+    streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
   } catch (err) {
     console.error('[cross] source', sourceSite.id, err.message);
   }
@@ -354,7 +384,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
       if (!match) return;
       const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 20000);
       recordHosts(responseHosts);
-      streams.forEach((s) => out.push({ ...s, sourceSite: other.name }));
+      streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
     }));
   }
 
@@ -386,7 +416,7 @@ async function extractFromImdbId(imdbId, type) {
         if (!match) return;
         const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 20000);
         recordHosts(responseHosts);
-        streams.forEach((s) => out.push({ ...s, sourceSite: site.name }));
+        streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(site) }));
       } catch (_) {}
     }));
     return out;
@@ -404,6 +434,32 @@ function isPlayableMediaUrl(u) {
     /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(\?|$)/i.test(u) ||
     /\/api\/file\/|googleusercontent\.com\/|\/stream|\/download|workers\.dev/i.test(u)
   );
+}
+
+async function fetchBridgeStreams(type, id) {
+  const base = (process.env.EXTERNAL_STREAM_BRIDGE_URL || '').replace(/\/+$/, '');
+  if (!base) return [];
+  try {
+    const r = await axios.get(`${base}/stream/${type}/${encodeURIComponent(id)}.json`, {
+      timeout: 8000,
+      validateStatus: (s) => s >= 200 && s < 300,
+    });
+    const list = Array.isArray(r.data?.streams) ? r.data.streams : [];
+    return list
+      .filter((st) => {
+        if (!st || typeof st.url !== 'string') return false;
+        if (isBlockedUrl(st.url)) return false;
+        return BRIDGE_IN_APP_ONLY ? isPlayableMediaUrl(st.url) : true;
+      })
+      .map((st) => ({
+        sourceSite: st.name || 'Bridge',
+        releaseTitle: st.title || 'Paired Stream Bridge',
+        url: st.url,
+        quality: st.quality || 'AUTO',
+      }));
+  } catch (_) {
+    return [];
+  }
 }
 
 function buildStreamObjects(s, baseUrl) {
@@ -483,7 +539,9 @@ app.get('/stream/:type/:id.json', async (req, res) => {
       extracted = await extractAcrossSites(site, pageUrl);
     }
 
-    const streams = sortStreams(extracted).flatMap((s) => buildStreamObjects(s, baseUrl));
+    const bridgeItems = await fetchBridgeStreams(type, raw);
+    const combined = [...extracted, ...bridgeItems];
+    const streams = sortStreams(combined).flatMap((s) => buildStreamObjects(s, baseUrl));
     res.json({ streams, cacheMaxAge: 1800 });
   } catch (err) {
     console.error('[stream]', err.message);
@@ -553,8 +611,8 @@ app.get('/debug/links', async (req, res) => {
   const pageUrl = req.query.url;
   if (!site || !pageUrl) return res.status(400).json({ error: 'site and url required' });
   try {
-    const r = await http.get(pageUrl);
-    const $ = cheerio.load(String(r.data || ''));
+    const { html } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+    const $ = cheerio.load(String(html || ''));
     const links = [];
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href');
@@ -571,7 +629,7 @@ app.get('/debug/links', async (req, res) => {
         alt: ($(el).attr('alt') || '').slice(0, 80),
       });
     });
-    res.json({ status: r.status, linkCount: links.length, links: links.slice(0, 80), imgs: imgs.slice(0, 25) });
+    res.json({ linkCount: links.length, links: links.slice(0, 80), imgs: imgs.slice(0, 25) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -584,7 +642,7 @@ app.get('/debug/clearcache', (_req, res) => {
 
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
-  res.type('text/plain').send(`Streamzy Streams v3.7.2\nInstall: ${baseUrl}/manifest.json\n`);
+  res.type('text/plain').send(`Streamzy Streams v3.7.4\nInstall: ${baseUrl}/manifest.json\n`);
 });
 
 app.use((_req, res) => res.status(404).send('Not found'));
