@@ -28,11 +28,28 @@ const http = axios.create({
   maxRedirects: 8,
   headers: {
     'User-Agent': UA,
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,/;q=0.8',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
   },
   validateStatus: () => true,
 });
+
+function collectUrls(html) {
+  const out = new Set();
+  for (const re of [HLS_RE, MP4_RE]) {
+    let m;
+    while ((m = re.exec(html)) !== null) out.add(m[0].replace(/&amp;/g, '&'));
+  }
+  const escRe = /"(file|src|url|source|stream|link|video_url|videoUrl|hls|hls_url|hlsUrl|playlist|manifest|contentUrl|download|videoLink)"\s*:\s*"(https?:\\?\/\\?\/[^"]+?)"/gi;
+  let em;
+  while ((em = escRe.exec(html)) !== null) {
+    const key = em[1];
+    const u = em[2].replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    if (VIDEO_EXT_RE.test(u) || /hls|manifest|playlist|video/i.test(key)) out.add(u);
+  }
+  return [...out];
+}
+
 
 // ---------------------------------------------------------------------------
 // Cache
