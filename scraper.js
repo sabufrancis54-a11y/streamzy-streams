@@ -323,7 +323,7 @@ function addExternal(found, externalUrl, meta = {}) {
   });
 }
 
-async function resolveViaBrowserless(url, found, responseHosts) {
+async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
   const token = process.env.BROWSERLESS_TOKEN;
   if (!token || isBlockedUrl(url)) return;
   try {
@@ -331,7 +331,7 @@ async function resolveViaBrowserless(url, found, responseHosts) {
     const r = await axios.post(endpoint, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 25000 });
     const html = String(r.data || '');
     try { responseHosts.add(new URL(url).hostname); } catch (_) {}
-    for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { host: parseHost(u) });
+    for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { ...meta, host: parseHost(u) });
   } catch (_) {}
 }
 
@@ -379,7 +379,7 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
     }
   } catch (_) {}
 
-  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts);
+  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts, meta);
 }
 
 async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
@@ -419,7 +419,7 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
     }
   } catch (_) {}
 
-  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts);
+  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts, meta);
 }
 
 async function resolveVikingfile(url, found, responseHosts, meta = {}) {
@@ -428,7 +428,7 @@ async function resolveVikingfile(url, found, responseHosts, meta = {}) {
     const res = await http.get(url, { headers: { Referer: url } });
     for (const u of collectMediaUrlsFromText(String(res.data || ''), url)) addDirect(found, u, { ...meta, host: parseHost(u) });
   } catch (_) {}
-  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts);
+  if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts, meta);
 }
 
 async function resolveDownload(url, found, responseHosts, meta = {}) {
@@ -481,33 +481,68 @@ async function extractStreams(pageUrl, site) {
       finalUrl
     );
 
-    const blocks = $('p, div, tr, li, .download-box, .links, .entry-content > *').toArray();
+    const secondaryPages = [];
     const candidates = [];
 
-    for (const el of blocks) {
+    $('a[href], button[data-href], button[data-url], iframe[src], source[src], video[src]').each((_, el) => {
       const $el = $(el);
-      const anchors = $el.find('a[href]');
-      if (!anchors.length) continue;
-      const blockText = $el.text().replace(/\s+/g, ' ').trim();
-      const releaseMeta = parseReleaseMeta(`${pageTitle} ${blockText}`);
+      const rawHref = $el.attr('href') || $el.attr('data-href') || $el.attr('data-url') || $el.attr('src') || '';
+      const abs = absoluteUrl(finalUrl, rawHref);
+      if (!abs) return;
 
-      anchors.each((_, a) => {
-        const href = absoluteUrl(finalUrl, $(a).attr('href'));
-        if (!href) return;
-        const label = $(a).text().replace(/\s+/g, ' ').trim();
-        if (FILE_HOSTS.test(href) || VIDEO_EXT_RE.test(href) || /download|hubcloud|gdflix|vikingfile|gofile|pixeldrain|mirror|watch/i.test(`${href} ${label}`)) {
-          candidates.push({
-            href,
-            meta: {
-              mirrorLabel: label.slice(0, 40),
-              quality: releaseMeta.quality,
-              size: releaseMeta.size,
-              sizeBytes: releaseMeta.sizeBytes,
-              releaseTitle: pageTitle || blockText.slice(0, 90),
-              releaseMeta,
-            },
-          });
+      const parentText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();
+      const label = ($el.attr('title') || $el.text() || '').replace(/\s+/g, ' ').trim();
+      const releaseMeta = parseReleaseMeta(`${pageTitle} ${label} ${parentText.slice(0, 240)}`);
+
+      const meta = {
+        mirrorLabel: (label || parseHost(abs)).slice(0, 45),
+        quality: releaseMeta.quality,
+        size: releaseMeta.size,
+        sizeBytes: releaseMeta.sizeBytes,
+        releaseTitle: pageTitle,
+        releaseMeta,
+      };
+
+      if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) {
+        candidates.push({ href: abs, meta });
+      } else if (/\/(download|links?|get-?link|mirror|file|watch)s?\b/i.test(abs) && !/\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(abs)) {
+        secondaryPages.push({ href: abs, meta });
+      }
+    });
+
+    for (const sec of secondaryPages.slice(0, 4)) {
+      try {
+        const r2 = await http.get(sec.href, { headers: { Referer: finalUrl } });
+        const f2 = (r2.request && r2.request.res && r2.request.res.responseUrl) || sec.href;
+        if (isBlockedUrl(f2)) continue;
+        try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
+        const $$ = cheerio.load(String(r2.data || ''));
+        $$('a[href], button[data-href], iframe[src]').each((_, el) => {
+          const href = $$(el).attr('href') || $$(el).attr('data-href') || $$(el).attr('src') || '';
+          const abs = absoluteUrl(f2, href);
+          if (!abs) return;
+          if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs) || /download|mirror|cloud|drive|gofile|pixeldrain/i.test(abs)) {
+            candidates.push({ href: abs, meta: sec.meta });
+          }
+        });
+        for (const u of collectMediaUrlsFromText(String(r2.data || ''), f2)) {
+          candidates.push({ href: u, meta: sec.meta });
         }
+      } catch (_) {}
+    }
+
+    for (const u of collectMediaUrlsFromText(html, finalUrl)) {
+      const releaseMeta = parseReleaseMeta(pageTitle);
+      candidates.push({
+        href: u,
+        meta: {
+          mirrorLabel: parseHost(u),
+          quality: releaseMeta.quality,
+          size: releaseMeta.size,
+          sizeBytes: releaseMeta.sizeBytes,
+          releaseTitle: pageTitle,
+          releaseMeta,
+        },
       });
     }
 
@@ -518,7 +553,7 @@ async function extractStreams(pageUrl, site) {
       return true;
     });
 
-    for (const cand of uniqueCandidates.slice(0, 12)) {
+    for (const cand of uniqueCandidates.slice(0, 16)) {
       await resolveDownload(cand.href, found, responseHosts, cand.meta);
     }
   } catch (_) {}

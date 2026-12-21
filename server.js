@@ -82,6 +82,7 @@ function buildManifest(baseUrl) {
         { name: 'search', isRequired: false },
         { name: 'skip', isRequired: false },
       ],
+      extraSupported: ['search', 'skip'],
     });
     catalogs.push({
       type: 'series',
@@ -91,14 +92,15 @@ function buildManifest(baseUrl) {
         { name: 'search', isRequired: false },
         { name: 'skip', isRequired: false },
       ],
+      extraSupported: ['search', 'skip'],
     });
   }
 
   return {
     id: 'org.stremio.streamzy',
-    version: '3.7.1',
+    version: '3.7.2',
     name: 'Streamzy Streams',
-    description: 'Movies & series streams from MalluMV and DVDPlay.',
+    description: 'In-app movies & series streams from MalluMV and DVDPlay.',
     ...(logoUrl ? { logo: logoUrl } : {}),
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'],
@@ -159,13 +161,15 @@ function parseExtra(extraStr) {
 }
 
 function sanitizePoster(poster, baseUrl, logoUrl) {
-  if (!poster || typeof poster !== 'string') {
+  if (!poster || typeof poster !== 'string' || isBlockedUrl(poster)) {
     return USE_LOGO_AS_POSTER_FALLBACK ? logoUrl : undefined;
   }
   let u = poster.trim();
   if (u.startsWith('//')) u = `https:${u}`;
   if (u.startsWith('/')) u = `${baseUrl}${u}`;
-  if (!/^https?:\/\//i.test(u)) return USE_LOGO_AS_POSTER_FALLBACK ? logoUrl : undefined;
+  if (!/^https?:\/\//i.test(u) || isBlockedUrl(u)) {
+    return USE_LOGO_AS_POSTER_FALLBACK ? logoUrl : undefined;
+  }
   if (/(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|\.svg(\?|$))/i.test(u)) {
     return USE_LOGO_AS_POSTER_FALLBACK ? logoUrl : undefined;
   }
@@ -303,13 +307,19 @@ function titleQueryFromUrl(pageUrl) {
 }
 
 function pickBestMatch(items, query) {
-  const qTokens = new Set(normTitle(query).split(' ').filter((t) => t.length >= 2));
+  const normQ = normTitle(query);
+  const qTokens = new Set(normQ.split(' ').filter((t) => t.length >= 2));
   if (!qTokens.size) return null;
   let best = null;
   let bestScore = 0;
   for (const it of items) {
-    const score = normTitle(it.title).split(' ').filter((t) => qTokens.has(t)).length;
-    if (score > bestScore) { bestScore = score; best = it; }
+    const normItem = normTitle(it.title);
+    let score = normItem.split(' ').filter((t) => qTokens.has(t)).length;
+    if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 2;
+    if (score > bestScore) {
+      bestScore = score;
+      best = it;
+    }
   }
   return bestScore >= 1 ? best : null;
 }
@@ -350,8 +360,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
 
   const seen = new Set();
   return out.filter((s) => {
-    const key = `${s.sourceSite || ''}|${s.mirrorLabel || ''}|${s.url || s.externalUrl || ''}`;
-    if ((!s.url && !s.externalUrl) || seen.has(key)) return false;
+    const target = s.url || s.externalUrl || '';
+    if (!target || isBlockedUrl(target)) return false;
+    const key = `${s.sourceSite || ''}|${s.mirrorLabel || ''}|${target}`;
+    if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
@@ -387,6 +399,7 @@ function isPlayableMediaUrl(u) {
   if (!u || typeof u !== 'string' || isBlockedUrl(u)) return false;
   if (/^https?:\/\/[^/]*drive\.google\.com\/file\/d\//i.test(u)) return false;
   if (/^https?:\/\/(www\.)?gofile\.io\/d\//i.test(u)) return false;
+  if (/hubcloud\.[^/]+\/video\//i.test(u)) return false;
   return (
     /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(\?|$)/i.test(u) ||
     /\/api\/file\/|googleusercontent\.com\/|\/stream|\/download|workers\.dev/i.test(u)
@@ -396,9 +409,7 @@ function isPlayableMediaUrl(u) {
 function buildStreamObjects(s, baseUrl) {
   const sourceName = s.sourceSite || 'Streamzy';
   const q = s.quality || 'AUTO';
-  const mirrorTag = s.mirrorLabel ? `[${s.mirrorLabel}]` : '';
-
-  const pills = [
+  const tags = [
     s.cbfc,
     s.sourceTag,
     s.hdrTag,
@@ -412,8 +423,8 @@ function buildStreamObjects(s, baseUrl) {
     s.host,
   ].filter(Boolean);
 
-  const header = cleanTitle(s.releaseTitle || `${sourceName} ${mirrorTag}`, '');
-  const detailLine = pills.join(' • ');
+  const header = cleanTitle(s.releaseTitle || sourceName, '');
+  const detailLine = tags.join(' • ');
   const bingeGroup = `streamzy-${sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${q.toLowerCase()}`;
 
   if (s.url && isPlayableMediaUrl(s.url)) {
@@ -573,7 +584,7 @@ app.get('/debug/clearcache', (_req, res) => {
 
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
-  res.type('text/plain').send(`Streamzy Streams v3.7.1\nInstall: ${baseUrl}/manifest.json\n`);
+  res.type('text/plain').send(`Streamzy Streams v3.7.2\nInstall: ${baseUrl}/manifest.json\n`);
 });
 
 app.use((_req, res) => res.status(404).send('Not found'));
