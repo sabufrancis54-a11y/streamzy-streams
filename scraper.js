@@ -59,18 +59,26 @@ function cached(key, fn) {
 let _browser = null;
 async function getBrowser() {
   if (_browser && _browser.isConnected()) return _browser;
-  const headless = IS_VISIBLE ? false : 'new';
-  console.log('[browser] launching headless=' + headless + ' profile=' + PROFILE_DIR);
-const launchOpts = {
-  userDataDir: PROFILE_DIR,
-  headless: headless,
-  args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--window-size=1366,900', '--disable-gpu'],
-  defaultViewport: { width: 1366, height: 900 },
-};
-if (CHROME_PATH) launchOpts.executablePath = CHROME_PATH;
-console.log('[browser] CHROME_PATH =', CHROME_PATH);
-console.log('[browser] exists?', require('fs').existsSync(CHROME_PATH));
-_browser = await puppeteer.launch(launchOpts);
+
+  const token = process.env.BROWSERLESS_TOKEN;
+  if (!token) throw new Error('BROWSERLESS_TOKEN env var is not set');
+
+  // Use residential proxy only if you're being blocked; it costs extra units
+  const useResidential = process.env.BROWSERLESS_RESIDENTIAL === '1';
+  const params = new URLSearchParams({
+    token,
+    solveCaptchas: 'true',
+    timeout: '300000',
+  });
+  if (useResidential) params.set('proxy', 'residential');
+
+  const endpoint = `wss://production-sfo.browserless.io/stealth?${params.toString()}`;
+  console.log('[browser] connecting to Browserless');
+
+  _browser = await puppeteer.connect({
+    browserWSEndpoint: endpoint,
+    defaultViewport: { width: 1366, height: 900 },
+  });
   _browser.on('disconnected', () => { _browser = null; });
   return _browser;
 }
