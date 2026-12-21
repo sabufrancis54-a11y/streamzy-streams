@@ -1,0 +1,458 @@
+'use strict';
+
+const express = require('express');
+const cors = require('cors');
+const axios = require('axios');
+
+const sites = require('./sites');
+const resolver = require('./resolver');
+const { searchSite, extractStreams, closeBrowser } = require('./scraper');
+
+const app = express();
+app.use(cors());
+app.set('trust proxy', true);
+
+app.use((req, _res, next) => {
+  console.log(new Date().toISOString() + ' ' + req.method + ' ' + req.originalUrl);
+  next();
+});
+
+const PORT = Number(process.env.PORT) || 7000;
+const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
+
+function qualityRank(q) {
+  if (!q) return 0;
+  const map = { '4K': 60, '1440p': 50, '1080p': 40, '720p': 30, 'HD': 25, '480p': 20, 'SD': 15, '360p': 10 };
+  return map[q] || 0;
+}
+
+function sortStreams(streams) {
+  return streams.slice().sort((a, b) => {
+    const ra = qualityRank(a.quality);
+    const rb = qualityRank(b.quality);
+    if (ra !== rb) return rb - ra;
+    const pa = a.url ? 0 : 1;
+    const pb = b.url ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    const sa = a.sizeBytes || 0;
+    const sb = b.sizeBytes || 0;
+    if (sa !== sb) return sb - sa;
+    return String(a.sourceSite || '').localeCompare(String(b.sourceSite || ''));
+  });
+}
+
+const manifest = {
+  id: 'org.stremio.streamzy',
+  version: '3.4.0',
+  name: 'Streamzy Streams',
+  description: 'Streams from MalluMV + DVDPlay — quality sorted, posters included.',
+  logo: 'https://upload.wikimedia.org/wikipedia/commons/1/18/Play_icon.svg',
+  resources: ['catalog', 'meta', 'stream'],
+  types: ['movie'],
+  catalogs: sites.map((s) => ({
+    type: 'movie',
+    id: 'scrape_' + s.id,
+    name: s.name,
+    extra: [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+    ],
+  })),
+  idPrefixes: sites.map((s) => s.id + ':'),
+};
+
+app.get('/manifest.json', (_req, res) => res.json(manifest));
+
+// FIXED: split on & FIRST, then decode each value — handles "Tom & Jerry"
+function parseExtra(extraStr) {
+  const out = {};
+  if (!extraStr) return out;
+  for (const part of extraStr.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq === -1) {
+      out[part] = '';
+    } else {
+      const key = part.slice(0, eq);
+      let val = part.slice(eq + 1);
+      try { val = decodeURIComponent(val); } catch (_) {}
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+async function catalogHandler(req, res) {
+  try {
+    const { type, id } = req.params;
+    if (type !== 'movie') return res.json({ metas: [] });
+
+    const siteId = id.replace(/^scrape_/, '');
+    const site = siteById[siteId];
+    if (!site) return res.json({ metas: [] });
+
+    const extra = { ...parseExtra(req.params.extra), ...req.query };
+    const query = typeof extra.search === 'string' ? extra.search : '';
+    const skip = Math.max(0, parseInt(extra.skip, 10) || 0);
+
+    const items = await searchSite(site, query);
+    const metas = items.slice(skip, skip + 30).map((it) => ({
+      id: site.id + ':' + Buffer.from(it.pageUrl).toString('base64url'),
+      type: 'movie',
+      name: it.title,
+      poster: it.poster || undefined,
+      description: '',
+    }));
+
+    res.json({ metas, cacheMaxAge: 60 });
+  } catch (err) {
+    console.error('[catalog]', err.message);
+    res.json({ metas: [] });
+  }
+}
+
+app.get('/catalog/:type/:id.json', catalogHandler);
+app.get('/catalog/:type/:id/:extra.json', catalogHandler);
+
+app.get('/meta/:type/:id.json', async (req, res) => {
+  try {
+    const { type } = req.params;
+    if (type !== 'movie') return res.json({ meta: null });
+
+    const raw = decodeURIComponent(req.params.id);
+    const sep = raw.indexOf(':');
+    const siteId = raw.slice(0, sep);
+    const encoded = raw.slice(sep + 1);
+    const site = siteById[siteId];
+    if (!site) return res.json({ meta: null });
+
+    const pageUrl = Buffer.from(encoded, 'base64url').toString('utf8');
+    res.json({
+      meta: {
+        id: raw,
+        type: 'movie',
+        name: pageUrl.split('/').filter(Boolean).pop() || 'Untitled',
+        behaviorHints: { defaultVideoId: raw },
+      },
+    });
+  } catch (err) {
+    console.error('[meta]', err.message);
+    res.json({ meta: null });
+  }
+});
+
+function titleQueryFromUrl(pageUrl) {
+  try {
+    const u = new URL(pageUrl);
+    const segs = u.pathname.split('/').filter(Boolean);
+    let last = segs[segs.length - 1] || '';
+    last = last.replace(/\.(html?|xhtml|php|aspx?)$/i, '');
+    last = last.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!last) return '';
+    return last.split(' ').slice(0, 3).join(' ');
+  } catch (_) { return ''; }
+}
+
+function normTitle(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function pickBestMatch(items, query) {
+  const qTokens = new Set(normTitle(query).split(' ').filter((t) => t.length >= 3));
+  if (qTokens.size === 0) return null;
+  let best = null;
+  let bestScore = 0;
+  for (const it of items) {
+    const tTokens = normTitle(it.title).split(' ').filter((t) => t.length >= 3);
+    let score = 0;
+    for (const t of tTokens) if (qTokens.has(t)) score++;
+    if (score > bestScore) { bestScore = score; best = it; }
+  }
+  return bestScore >= 1 ? best : null;
+}
+
+async function extractAcrossSites(sourceSite, pageUrl) {
+  const out = [];
+  try {
+    const { streams } = await extractStreams(pageUrl, sourceSite);
+    for (const s of streams) out.push(Object.assign({}, s, { sourceSite: s.sourceSite || sourceSite.name }));
+  } catch (err) {
+    console.error('[cross] source', sourceSite.id, err.message);
+  }
+
+  const query = titleQueryFromUrl(pageUrl);
+  if (query) {
+    const others = sites.filter((s) => s.id !== sourceSite.id);
+    await Promise.all(
+      others.map(async (other) => {
+        try {
+          const items = await searchSite(other, query);
+          const match = pickBestMatch(items, query);
+          if (!match) {
+            console.log('[cross] no match on ' + other.id + ' for: ' + query);
+            return;
+          }
+          const { streams } = await extractStreams(match.pageUrl, other);
+          for (const s of streams) out.push(Object.assign({}, s, { sourceSite: s.sourceSite || other.name }));
+          console.log('[cross] ' + other.id + ' matched "' + match.title + '" -> ' + streams.length + ' streams');
+        } catch (err) {
+          console.error('[cross] ' + other.id, err.message);
+        }
+      })
+    );
+  }
+
+  const seen = new Set();
+  return out.filter((s) => {
+    const key = s.url || s.externalUrl || '';
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function buildTitleLine(s) {
+  const parts = [];
+  if (s.sourceSite) parts.push(s.sourceSite);
+  if (s.size) parts.push(s.size);
+  if (s.host) parts.push(s.host);
+  return parts.join(' • ') || 'Stream';
+}
+
+app.get('/stream/:type/:id.json', async (req, res) => {
+  try {
+    const { type } = req.params;
+    if (type !== 'movie') return res.json({ streams: [] });
+
+    const raw = decodeURIComponent(req.params.id);
+    const sep = raw.indexOf(':');
+    const siteId = raw.slice(0, sep);
+    const encoded = raw.slice(sep + 1);
+    const site = siteById[siteId];
+    if (!site) return res.json({ streams: [] });
+
+    const pageUrl = Buffer.from(encoded, 'base64url').toString('utf8');
+    const extracted = await extractAcrossSites(site, pageUrl);
+    const sorted = sortStreams(extracted);
+
+    const baseUrl = req.protocol + '://' + req.get('host');
+    const streams = [];
+
+let skippedOpen = 0;
+for (const s of sorted) {
+  if (!s.url) { skippedOpen++; continue; }
+  const titleLine = buildTitleLine(s);
+  const qBadge = s.quality || 'Stream';
+  const isHls = /\.m3u8/i.test(s.url);
+  streams.push({
+    name: qBadge,
+    title: titleLine + (isHls ? ' • HLS' : ''),
+    url: s.url,
+    behaviorHints: { notWebReady: isHls },
+  });
+  streams.push({
+    name: qBadge + ' PROXY',
+    title: titleLine + ' • proxy' + (isHls ? ' • HLS' : ''),
+    url: baseUrl + '/proxy?url=' + encodeURIComponent(s.url),
+    behaviorHints: { notWebReady: isHls },
+  });
+}
+if (skippedOpen > 0) console.log('[stream] skipped ' + skippedOpen + ' browser-only links');
+
+    res.json({ streams, cacheMaxAge: 1800 });
+  } catch (err) {
+    console.error('[stream]', err.message);
+    res.json({ streams: [] });
+  }
+});
+
+let _allowedCache = { t: 0, set: new Set() };
+async function getAllowedHosts() {
+  const now = Date.now();
+  if (now - _allowedCache.t < 60 * 1000) return _allowedCache.set;
+
+  const set = new Set(['archive.org']);
+  for (const site of sites) {
+    for (const seed of site.seeds || []) {
+      try { set.add(new URL(seed).hostname); } catch (_) {}
+    }
+    for (const h of site.embedHosts || []) set.add(h.toLowerCase());
+    try {
+      const base = await resolver.resolve(site);
+      set.add(new URL(base).hostname);
+    } catch (_) {}
+  }
+  _allowedCache = { t: now, set };
+  return set;
+}
+
+function hostMatches(hostname, allowedSet) {
+  hostname = hostname.toLowerCase();
+  if (allowedSet.has(hostname)) return true;
+  for (const h of allowedSet) {
+    if (hostname.endsWith('.' + h)) return true;
+  }
+  return false;
+}
+
+function rewriteM3u8(text, manifestUrl, proxyBase) {
+  let baseUrl;
+  try { baseUrl = new URL(manifestUrl); } catch (_) { return text; }
+
+  const lines = text.split(/\r?\n/);
+  return lines
+    .map((line) => {
+      line = line.replace(/URI="([^"]+)"/g, (match, uri) => {
+        try {
+          const abs = new URL(uri, baseUrl).toString();
+          return 'URI="' + proxyBase + '/proxy?url=' + encodeURIComponent(abs) + '"';
+        } catch (_) { return match; }
+      });
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) return line;
+      try {
+        const abs = new URL(trimmed, baseUrl).toString();
+        return proxyBase + '/proxy?url=' + encodeURIComponent(abs);
+      } catch (_) { return line; }
+    })
+    .join('\n');
+}
+
+app.get('/proxy', async (req, res) => {
+  const target = req.query.url;
+  if (!target || typeof target !== 'string') return res.status(400).send('Missing url');
+
+  let u;
+  try { u = new URL(target); } catch (_) { return res.status(400).send('Invalid url'); }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return res.status(400).send('Bad protocol');
+
+  const allowed = await getAllowedHosts();
+  if (!hostMatches(u.hostname, allowed)) {
+    console.log('[proxy] 403 host not allowed: ' + u.hostname);
+    return res.status(403).send('Host not allowed: ' + u.hostname);
+  }
+
+  const proxyBase = req.protocol + '://' + req.get('host');
+
+  try {
+    const headers = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    };
+    if (req.headers.range) headers.Range = req.headers.range;
+    if (req.headers.referer) headers.Referer = req.headers.referer;
+    else headers.Referer = 'https://' + u.hostname + '/';
+
+    const upstream = await axios({
+      url: target,
+      method: 'GET',
+      responseType: 'stream',
+      maxRedirects: 8,
+      timeout: 30000,
+      validateStatus: () => true,
+      headers,
+    });
+
+    const ct = (upstream.headers['content-type'] || '').toLowerCase();
+    const isM3u8 = /\.m3u8(\?|$)/i.test(target) || ct.includes('mpegurl') || ct.includes('m3u8');
+
+    if (isM3u8 && upstream.status < 400) {
+      const chunks = [];
+      upstream.data.on('data', (c) => chunks.push(c));
+      upstream.data.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const rewritten = rewriteM3u8(body, target, proxyBase);
+        res.status(upstream.status);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(rewritten);
+      });
+      upstream.data.on('error', () => res.destroy());
+      return;
+    }
+
+    res.status(upstream.status);
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
+      if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
+    }
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+
+    upstream.data.pipe(res);
+    upstream.data.on('error', () => res.destroy());
+    res.on('close', () => upstream.data.destroy());
+  } catch (err) {
+    console.error('[proxy]', err.message);
+    if (!res.headersSent) res.status(502).send('Upstream error');
+    else res.destroy();
+  }
+});
+
+app.get('/debug/resolve', async (req, res) => {
+  const site = siteById[req.query.site];
+  if (!site) return res.status(400).json({ error: 'unknown site', sites: Object.keys(siteById) });
+  const fresh = req.query.refresh === '1';
+  const base = fresh ? await resolver.refresh(site) : await resolver.resolve(site);
+  res.json({ site: site.id, base, seeds: site.seeds, cached: resolver.loadCache()[site.id] || null });
+});
+
+app.get('/debug/search', async (req, res) => {
+  const site = siteById[req.query.site];
+  if (!site) return res.status(400).json({ error: 'unknown site' });
+  try {
+    const items = await searchSite(site, req.query.q || '');
+    res.json({ site: site.id, query: req.query.q || '', count: items.length, items });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/debug/extract', async (req, res) => {
+  const site = siteById[req.query.site];
+  if (!site) return res.status(400).json({ error: 'unknown site' });
+  const pageUrl = req.query.url;
+  if (!pageUrl) return res.status(400).json({ error: 'missing url param' });
+  try {
+    const { streams, responseHosts } = await extractStreams(pageUrl, site);
+    const sorted = sortStreams(streams);
+    res.json({ site: site.id, pageUrl, streamCount: sorted.length, streams: sorted, responseHosts });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+app.get('/debug/cross', async (req, res) => {
+  const site = siteById[req.query.site];
+  if (!site) return res.status(400).json({ error: 'unknown site' });
+  const pageUrl = req.query.url;
+  if (!pageUrl) return res.status(400).json({ error: 'missing url param' });
+  try {
+    const streams = await extractAcrossSites(site, pageUrl);
+    const sorted = sortStreams(streams);
+    res.json({ site: site.id, pageUrl, count: sorted.length, streams: sorted });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/', (req, res) => {
+  const base = req.protocol + '://' + req.get('host');
+  res.type('text/plain').send(
+    'Streamzy Streams — Stremio addon (v3.4)\n\n' +
+    'Install URL:\n  ' + base + '/manifest.json\n'
+  );
+});
+
+app.use((_req, res) => res.status(404).send('Not found'));
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log('Addon ready: http://localhost:' + PORT + '/manifest.json');
+});
+
+async function shutdown() {
+  console.log('Shutting down...');
+  server.close();
+  await closeBrowser();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
