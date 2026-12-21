@@ -40,9 +40,6 @@ const http = axios.create({
 const CACHE_TTL = 15 * 60 * 1000;
 const cache = new Map();
 function clearCache() { cache.clear(); console.log('[cache] cleared, size=' + cache.size); }
-const CACHE_TTL = 15 * 60 * 1000;
-const cache = new Map();
-function clearCache() { cache.clear(); console.log('[cache] cleared, size=' + cache.size); }
 function cached(key, fn) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.t < CACHE_TTL) return Promise.resolve(hit.v);
