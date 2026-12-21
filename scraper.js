@@ -14,10 +14,6 @@ puppeteer.use(StealthPlugin());
 // Change this ONE line if Chrome is under "Program Files (x86)" or you use Edge
 const os = require('os');
 const puppeteerExec = require('puppeteer'); // add at top if not already there
-const CHROME_PATH = os.platform() === 'win32'
-  ? (process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe')
-  : puppeteerExec.executablePath(); // resolves to .cache/puppeteer/.../chrome via puppeteer.config.cjs
-const PROFILE_DIR = path.join(__dirname, '.chrome-profile');
 
 const IS_VISIBLE = process.env.HEADLESS === 'false';
 const INITIAL_WAIT_MS = IS_VISIBLE ? Number(process.env.INITIAL_WAIT_MS || 30000) : 6000;
