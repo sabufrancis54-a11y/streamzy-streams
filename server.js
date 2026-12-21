@@ -12,7 +12,6 @@ const resolver = require('./resolver');
 const {
   searchSite,
   extractStreams,
-  closeBrowser,
   clearCache,
   cleanTitle,
   isBlockedUrl,
@@ -33,18 +32,15 @@ const PORT = Number(process.env.PORT) || 7000;
 const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
 const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === '1';
 const IN_APP_ONLY = process.env.IN_APP_ONLY !== '0';
-const BRIDGE_IN_APP_ONLY = process.env.BRIDGE_IN_APP_ONLY !== '0';
 
 const SITE_META = {
   mallumv: {
     name: 'MalluMV',
-    description:
-      'Malayalam & regional releases from MalluMV. In-app direct/proxy streams appear when unlocked; pair a debrid or bridge addon for locker-gated titles.',
+    description: 'Malayalam & regional releases from MalluMV — direct HTTPS streams.',
   },
   dvdplay: {
     name: 'DVDPlay',
-    description:
-      'Movies & series mirrors from DVDPlay. In-app direct/proxy streams appear when unlocked; pair a debrid or bridge addon for locker-gated titles.',
+    description: 'Movies & series mirrors from DVDPlay — direct HTTPS streams.',
   },
 };
 
@@ -87,7 +83,9 @@ function detectImageMime(filePath) {
 }
 
 function getBaseUrl(req) {
-  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
   const host = req.get('host');
   return `${proto}://${host}`;
 }
@@ -123,10 +121,10 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '3.7.4',
+    version: '4.0.0',
     name: 'Streamzy Streams',
     description:
-      'In-app movies & series streams from MalluMV and DVDPlay. Blocks external/social redirects; pair a debrid or bridge addon for locker-gated titles.',
+      'Direct HTTPS movie & series streams from MalluMV and DVDPlay. Works in global search and catalogs.',
     ...(logoUrl ? { logo: logoUrl } : {}),
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'],
@@ -145,11 +143,22 @@ app.get('/logo.png', (_req, res) => {
 
 app.get('/manifest.json', (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
   res.json(buildManifest(getBaseUrl(req)));
 });
 
 function qualityRank(q) {
-  const map = { '4K': 60, '1440p': 50, '1080p': 40, '720p': 30, 'HD': 25, '480p': 20, 'SD': 15, '360p': 10, 'AUTO': 5 };
+  const map = {
+    '4K': 60,
+    '1440p': 50,
+    '1080p': 40,
+    '720p': 30,
+    HD: 25,
+    '480p': 20,
+    SD: 15,
+    '360p': 10,
+    AUTO: 5,
+  };
   return map[q] || 0;
 }
 
@@ -179,7 +188,9 @@ function parseExtra(extraStr) {
     } else {
       const k = part.slice(0, eq);
       let v = part.slice(eq + 1);
-      try { v = decodeURIComponent(v); } catch (_) {}
+      try {
+        v = decodeURIComponent(v);
+      } catch (_) {}
       out[k] = v;
     }
   }
@@ -204,7 +215,9 @@ function sanitizePoster(poster, baseUrl, logoUrl) {
 
 function looksLikeSeries(item) {
   const txt = `${item.title || ''} ${item.pageUrl || ''}`;
-  return /\b(season|s\d{1,2}|ep\.?\s*\d+|episode|series|web\s*series|tv\s*show|complete)\b/i.test(txt);
+  return /\b(season|s\d{1,2}|ep\.?\s*\d+|episode|series|web\s*series|tv\s*show|complete)\b/i.test(
+    txt
+  );
 }
 
 async function catalogHandler(req, res) {
@@ -243,7 +256,7 @@ async function catalogHandler(req, res) {
       };
     });
 
-    res.json({ metas, cacheMaxAge: 60 });
+    res.json({ metas, cacheMaxAge: 120 });
   } catch (err) {
     console.error('[catalog]', err.message);
     res.json({ metas: [] });
@@ -258,6 +271,8 @@ app.get('/meta/:type/:id.json', async (req, res) => {
     const type = req.params.type;
     if (type !== 'movie' && type !== 'series') return res.json({ meta: null });
     const raw = decodeURIComponent(req.params.id);
+
+    // For IMDb IDs we let Cinemeta handle meta; return null so Stremio uses its own
     if (raw.startsWith('tt')) return res.json({ meta: null });
 
     const sep = raw.indexOf(':');
@@ -275,11 +290,14 @@ app.get('/meta/:type/:id.json', async (req, res) => {
       const { html } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
       const $ = cheerio.load(String(html || ''));
       const rawHeading =
-        $('h1, .entry-title, .post-title, .movie-title').first().text() ||
+        $('h1, .entry-title, .post-title, .movie-title, .mainTitle').first().text() ||
         $('meta[property="og:title"]').attr('content') ||
         $('title').first().text() ||
         '';
-      title = cleanTitle(rawHeading.replace(/\s*[-|–]\s*(MalluMV|DVDPlay).*$/i, ''), pageUrl);
+      title = cleanTitle(
+        rawHeading.replace(/\s*[-|–]\s*(MalluMV|DVDPlay|MalluMv).*$/i, ''),
+        pageUrl
+      );
 
       const og =
         $('meta[property="og:image"]').attr('content') ||
@@ -317,7 +335,10 @@ function normTitle(s) {
   return String(s || '')
     .toLowerCase()
     .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/\b(true|web-?dl|webrip|hdrip|bluray|bdrip|dvdrip|predvd|cam|4k|2160p|1080p|720p|480p|hevc|x265|x264|atmos|esub|malayalam|tamil|hindi|telugu|kannada|untouched|season|episode|s\d{1,2}|e\d{1,2})\b/gi, ' ')
+    .replace(
+      /\b(true|web-?dl|webrip|hdrip|bluray|bdrip|brrip|dvdrip|predvd|cam|4k|2160p|1080p|720p|480p|hevc|x265|x264|atmos|esub|malayalam|tamil|hindi|telugu|kannada|untouched|season|episode|s\d{1,2}|e\d{1,2}|hq|full\s*movie)\b/gi,
+      ' '
+    )
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
@@ -329,7 +350,7 @@ function titleQueryFromUrl(pageUrl) {
       .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
       .replace(/[-_]+/g, ' ')
       .trim();
-    return normTitle(last).split(' ').filter(Boolean).slice(0, 4).join(' ');
+    return normTitle(last).split(' ').filter(Boolean).slice(0, 5).join(' ');
   } catch (_) {
     return '';
   }
@@ -337,20 +358,33 @@ function titleQueryFromUrl(pageUrl) {
 
 function pickBestMatch(items, query) {
   const normQ = normTitle(query);
-  const qTokens = new Set(normQ.split(' ').filter((t) => t.length >= 2));
-  if (!qTokens.size) return null;
+  const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
+  if (!qTokens.length) return null;
+
   let best = null;
   let bestScore = 0;
+
   for (const it of items) {
     const normItem = normTitle(it.title);
-    let score = normItem.split(' ').filter((t) => qTokens.has(t)).length;
-    if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 2;
-    if (score > bestScore) {
+    const itemTokens = new Set(normItem.split(' ').filter((t) => t.length >= 2));
+
+    let score = 0;
+    for (const t of qTokens) {
+      if (itemTokens.has(t)) score += 2;
+      else if (normItem.includes(t)) score += 1;
+    }
+    // Strong bonus for full phrase match
+    if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 4;
+    // Prefer shorter titles when scores equal (less noise)
+    if (score > bestScore || (score === bestScore && score > 0 && normItem.length < (best ? normTitle(best.title).length : 999))) {
       bestScore = score;
       best = it;
     }
   }
-  return bestScore >= 1 ? best : null;
+
+  // Require at least half the query tokens matched
+  const minScore = Math.max(2, Math.ceil(qTokens.length * 0.6));
+  return bestScore >= minScore ? best : null;
 }
 
 const _dynamicAllowedHosts = new Set();
@@ -360,7 +394,9 @@ function recordHosts(hosts) {
 
 function withTimeout(promise, ms) {
   let timer;
-  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); });
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout')), ms);
+  });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
@@ -368,7 +404,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
   const sourceLabel = getSiteName(sourceSite);
   try {
-    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 25000);
+    const { streams, responseHosts } = await withTimeout(
+      extractStreams(pageUrl, sourceSite),
+      28000
+    );
     recordHosts(responseHosts);
     streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
   } catch (err) {
@@ -378,14 +417,21 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   const query = titleQueryFromUrl(pageUrl);
   if (query) {
     const others = sites.filter((s) => s.id !== sourceSite.id);
-    await Promise.allSettled(others.map(async (other) => {
-      const items = await withTimeout(searchSite(other, query), 10000);
-      const match = pickBestMatch(items, query);
-      if (!match) return;
-      const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 20000);
-      recordHosts(responseHosts);
-      streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
-    }));
+    await Promise.allSettled(
+      others.map(async (other) => {
+        try {
+          const items = await withTimeout(searchSite(other, query), 12000);
+          const match = pickBestMatch(items, query);
+          if (!match) return;
+          const { streams, responseHosts } = await withTimeout(
+            extractStreams(match.pageUrl, other),
+            22000
+          );
+          recordHosts(responseHosts);
+          streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
+        } catch (_) {}
+      })
+    );
   }
 
   const seen = new Set();
@@ -402,25 +448,57 @@ async function extractAcrossSites(sourceSite, pageUrl) {
 async function extractFromImdbId(imdbId, type) {
   try {
     const cinemetaType = type === 'series' ? 'series' : 'movie';
-    const r = await axios.get(`https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbId}.json`, {
-      timeout: 6000,
-      validateStatus: () => true,
-    });
-    const title = r.data && r.data.meta && r.data.meta.name;
-    if (!title) return [];
+    const r = await axios.get(
+      `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbId}.json`,
+      {
+        timeout: 8000,
+        validateStatus: () => true,
+      }
+    );
+    const meta = r.data && r.data.meta;
+    if (!meta || !meta.name) {
+      console.log('[imdb] no cinemeta for', imdbId);
+      return [];
+    }
+
+    const title = meta.name;
+    const year = meta.year || (meta.releaseInfo || '').toString().slice(0, 4);
+    const searchQueries = [title];
+    if (year) searchQueries.push(`${title} ${year}`);
+
+    console.log('[imdb] searching', title, year || '', 'across sites');
+
     const out = [];
-    await Promise.allSettled(sites.map(async (site) => {
-      try {
-        const items = await withTimeout(searchSite(site, title), 10000);
-        const match = pickBestMatch(items, title);
-        if (!match) return;
-        const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 20000);
-        recordHosts(responseHosts);
-        streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(site) }));
-      } catch (_) {}
-    }));
+    await Promise.allSettled(
+      sites.map(async (site) => {
+        try {
+          let match = null;
+          for (const q of searchQueries) {
+            const items = await withTimeout(searchSite(site, q), 14000);
+            match = pickBestMatch(items, title);
+            if (match) break;
+          }
+          if (!match) {
+            console.log('[imdb] no match on', site.id, 'for', title);
+            return;
+          }
+          console.log('[imdb] matched', site.id, '->', match.pageUrl);
+          const { streams, responseHosts } = await withTimeout(
+            extractStreams(match.pageUrl, site),
+            28000
+          );
+          recordHosts(responseHosts);
+          streams.forEach((s) =>
+            out.push({ ...s, sourceSite: getSiteName(site) })
+          );
+        } catch (err) {
+          console.error('[imdb]', site.id, err.message);
+        }
+      })
+    );
     return out;
-  } catch (_) {
+  } catch (err) {
+    console.error('[imdb] fatal', err.message);
     return [];
   }
 }
@@ -432,34 +510,10 @@ function isPlayableMediaUrl(u) {
   if (/hubcloud\.[^/]+\/video\//i.test(u)) return false;
   return (
     /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(\?|$)/i.test(u) ||
-    /\/api\/file\/|googleusercontent\.com\/|\/stream|\/download|workers\.dev/i.test(u)
+    /\/api\/file\/|googleusercontent\.com|\/stream|\/download|workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(
+      u
+    )
   );
-}
-
-async function fetchBridgeStreams(type, id) {
-  const base = (process.env.EXTERNAL_STREAM_BRIDGE_URL || '').replace(/\/+$/, '');
-  if (!base) return [];
-  try {
-    const r = await axios.get(`${base}/stream/${type}/${encodeURIComponent(id)}.json`, {
-      timeout: 8000,
-      validateStatus: (s) => s >= 200 && s < 300,
-    });
-    const list = Array.isArray(r.data?.streams) ? r.data.streams : [];
-    return list
-      .filter((st) => {
-        if (!st || typeof st.url !== 'string') return false;
-        if (isBlockedUrl(st.url)) return false;
-        return BRIDGE_IN_APP_ONLY ? isPlayableMediaUrl(st.url) : true;
-      })
-      .map((st) => ({
-        sourceSite: st.name || 'Bridge',
-        releaseTitle: st.title || 'Paired Stream Bridge',
-        url: st.url,
-        quality: st.quality || 'AUTO',
-      }));
-  } catch (_) {
-    return [];
-  }
 }
 
 function buildStreamObjects(s, baseUrl) {
@@ -475,7 +529,7 @@ function buildStreamObjects(s, baseUrl) {
     s.multiLang ? 'MULTI LANG' : '',
     s.langs ? `[${s.langs}]` : '',
     s.hasEsub ? 'ESub' : '',
-    s.size ? `📦 ${s.size}` : '',
+    s.size ? `${s.size}` : '',
     s.host,
   ].filter(Boolean);
 
@@ -486,21 +540,31 @@ function buildStreamObjects(s, baseUrl) {
   if (s.url && isPlayableMediaUrl(s.url)) {
     const isHls = /\.m3u8/i.test(s.url);
     const isMkv = /\.mkv/i.test(s.url);
-    const hints = { notWebReady: isHls || isMkv, bingeGroup };
-    return [
+    const hints = {
+      notWebReady: isHls || isMkv,
+      bingeGroup,
+    };
+    // Prefer proxy for hosts that often need Referer
+    const needsProxy =
+      /pixeldrain|hubcloud|gamerxyt|workers\.dev|googleusercontent/i.test(s.url);
+
+    const streams = [
       {
         name: `${sourceName} • ${q}`,
-        title: `${header}\n${detailLine}\nIn-App Direct`,
+        title: `${header}\n${detailLine}\nDirect HTTPS`,
         url: s.url,
         behaviorHints: hints,
       },
-      {
+    ];
+    if (needsProxy) {
+      streams.push({
         name: `${sourceName} PROXY • ${q}`,
-        title: `${header}\n${detailLine}\nIn-App Proxy`,
+        title: `${header}\n${detailLine}\nProxy`,
         url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
         behaviorHints: hints,
-      },
-    ];
+      });
+    }
+    return streams;
   }
 
   if (IN_APP_ONLY) return [];
@@ -510,7 +574,7 @@ function buildStreamObjects(s, baseUrl) {
     return [
       {
         name: `${sourceName} EXT • ${q}`,
-        title: `${header}\n${detailLine}\nExternal Mirror`,
+        title: `${header}\n${detailLine}\nExternal`,
         externalUrl: extTarget,
         behaviorHints: { bingeGroup },
       },
@@ -526,8 +590,11 @@ app.get('/stream/:type/:id.json', async (req, res) => {
     const raw = decodeURIComponent(req.params.id);
     const baseUrl = getBaseUrl(req);
 
+    console.log('[stream] request', type, raw);
+
     let extracted = [];
     if (raw.startsWith('tt')) {
+      // Global search / IMDb path — this is the critical path for HDHub-style behaviour
       extracted = await extractFromImdbId(raw, type);
     } else {
       const parts = raw.split(':');
@@ -539,9 +606,8 @@ app.get('/stream/:type/:id.json', async (req, res) => {
       extracted = await extractAcrossSites(site, pageUrl);
     }
 
-    const bridgeItems = await fetchBridgeStreams(type, raw);
-    const combined = [...extracted, ...bridgeItems];
-    const streams = sortStreams(combined).flatMap((s) => buildStreamObjects(s, baseUrl));
+    const streams = sortStreams(extracted).flatMap((s) => buildStreamObjects(s, baseUrl));
+    console.log('[stream] returning', streams.length, 'streams for', raw);
     res.json({ streams, cacheMaxAge: 1800 });
   } catch (err) {
     console.error('[stream]', err.message);
@@ -552,18 +618,43 @@ app.get('/stream/:type/:id.json', async (req, res) => {
 let _allowedCache = { t: 0, set: new Set() };
 async function getAllowedHosts() {
   const now = Date.now();
-  if (now - _allowedCache.t < 60 * 1000) return new Set([..._allowedCache.set, ..._dynamicAllowedHosts]);
+  if (now - _allowedCache.t < 60 * 1000)
+    return new Set([..._allowedCache.set, ..._dynamicAllowedHosts]);
   const set = new Set([
-    'archive.org', 'pixeldrain.com', 'pixeldrain.dev',
-    'hubcloud.one', 'hubcloud.cx', 'hubcloud.ink', 'hubcloud.dad', 'hubcloud.mov',
-    'gdflix.dev', 'gdflix.dad', 'vikingfile.com',
-    'gadgetsweb.xyz', 'gamerxyt.com',
-    'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com',
+    'archive.org',
+    'pixeldrain.com',
+    'pixeldrain.dev',
+    'hubcloud.one',
+    'hubcloud.cx',
+    'hubcloud.ink',
+    'hubcloud.dad',
+    'hubcloud.mov',
+    'hubcloud.xyz',
+    'hubcloud.club',
+    'hubcloud.day',
+    'hubcloud.fans',
+    'gamerxyt.com',
+    'gdflix.dev',
+    'gdflix.dad',
+    'gdflix.io',
+    'vikingfile.com',
+    'gadgetsweb.xyz',
+    'drive.google.com',
+    'drive.usercontent.google.com',
+    'video-downloads.googleusercontent.com',
+    'workers.dev',
+    'r2.dev',
   ]);
   for (const site of sites) {
-    for (const seed of site.seeds || []) { try { set.add(new URL(seed).hostname); } catch (_) {} }
+    for (const seed of site.seeds || []) {
+      try {
+        set.add(new URL(seed).hostname);
+      } catch (_) {}
+    }
     for (const h of site.embedHosts || []) set.add(h.toLowerCase());
-    try { set.add(new URL(await resolver.resolve(site)).hostname); } catch (_) {}
+    try {
+      set.add(new URL(await resolver.resolve(site)).hostname);
+    } catch (_) {}
   }
   _allowedCache = { t: now, set };
   return new Set([...set, ..._dynamicAllowedHosts]);
@@ -578,21 +669,31 @@ function hostMatches(hostname, allowedSet) {
 
 app.get('/proxy', async (req, res) => {
   const target = req.query.url;
-  if (!target || typeof target !== 'string' || isBlockedUrl(target)) return res.status(400).send('Invalid url');
+  if (!target || typeof target !== 'string' || isBlockedUrl(target))
+    return res.status(400).send('Invalid url');
   let u;
-  try { u = new URL(target); } catch (_) { return res.status(400).send('Invalid url'); }
+  try {
+    u = new URL(target);
+  } catch (_) {
+    return res.status(400).send('Invalid url');
+  }
   const allowed = await getAllowedHosts();
-  if (!hostMatches(u.hostname, allowed)) return res.status(403).send(`Host not allowed: ${u.hostname}`);
+  if (!hostMatches(u.hostname, allowed))
+    return res.status(403).send(`Host not allowed: ${u.hostname}`);
 
   try {
-    const headers = { 'User-Agent': 'Mozilla/5.0', Referer: req.headers.referer || `https://${u.hostname}/` };
+    const headers = {
+      'User-Agent': USER_AGENT,
+      Referer: `https://${u.hostname}/`,
+      Accept: '*/*',
+    };
     if (req.headers.range) headers.Range = req.headers.range;
     const upstream = await axios({
       url: target,
       method: 'GET',
       responseType: 'stream',
       maxRedirects: 8,
-      timeout: 30000,
+      timeout: 45000,
       validateStatus: () => true,
       headers,
     });
@@ -600,11 +701,15 @@ app.get('/proxy', async (req, res) => {
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
       if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
     }
+    res.setHeader('Access-Control-Allow-Origin', '*');
     upstream.data.pipe(res);
   } catch (_) {
     if (!res.headersSent) res.status(502).send('Upstream error');
   }
 });
+
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 app.get('/debug/links', async (req, res) => {
   const site = siteById[req.query.site];
@@ -617,19 +722,39 @@ app.get('/debug/links', async (req, res) => {
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href');
       const text = $(el).text().replace(/\s+/g, ' ').trim();
-      if (href && !isBlockedUrl(href) && (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch/i.test(href))) {
+      if (
+        href &&
+        !isBlockedUrl(href) &&
+        (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch|internal|pixeldrain/i.test(href))
+      ) {
         links.push({ text: text.slice(0, 120), href });
       }
     });
-    const imgs = [];
-    $('img').each((_, el) => {
-      imgs.push({
-        src: $(el).attr('src') || '',
-        dataSrc: $(el).attr('data-src') || '',
-        alt: ($(el).attr('alt') || '').slice(0, 80),
-      });
-    });
-    res.json({ linkCount: links.length, links: links.slice(0, 80), imgs: imgs.slice(0, 25) });
+    res.json({ linkCount: links.length, links: links.slice(0, 100) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/debug/search', async (req, res) => {
+  const site = siteById[req.query.site || 'mallumv'];
+  const q = req.query.q || '';
+  if (!site) return res.status(400).json({ error: 'bad site' });
+  try {
+    const items = await searchSite(site, q);
+    res.json({ count: items.length, items: items.slice(0, 20) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/debug/stream', async (req, res) => {
+  const imdb = req.query.imdb;
+  const type = req.query.type || 'movie';
+  if (!imdb) return res.status(400).json({ error: 'imdb required' });
+  try {
+    const extracted = await extractFromImdbId(imdb, type);
+    res.json({ count: extracted.length, streams: extracted.slice(0, 15) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -642,12 +767,20 @@ app.get('/debug/clearcache', (_req, res) => {
 
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
-  res.type('text/plain').send(`Streamzy Streams v3.7.4\nInstall: ${baseUrl}/manifest.json\n`);
+  res.type('text/plain').send(
+    `Streamzy Streams v4.0.0\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+  );
 });
 
 app.use((_req, res) => res.status(404).send('Not found'));
 
-const server = app.listen(PORT, '0.0.0.0', () => console.log(`Addon ready on ${PORT}`));
-async function shutdown() { server.close(); await closeBrowser(); process.exit(0); }
+const server = app.listen(PORT, '0.0.0.0', () =>
+  console.log(`Streamzy addon ready on ${PORT}`)
+);
+
+async function shutdown() {
+  server.close();
+  process.exit(0);
+}
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
