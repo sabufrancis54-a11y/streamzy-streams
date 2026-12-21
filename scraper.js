@@ -4,6 +4,7 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+const puppeteerCore = require('puppeteer');
 const resolver = require('./resolver');
 const path = require('path');
 const fs = require('fs');
@@ -12,7 +13,10 @@ puppeteer.use(StealthPlugin());
 
 // Change this ONE line if Chrome is under "Program Files (x86)" or you use Edge
 const os = require('os');
-const CHROME_PATH = process.env.CHROME_PATH || (os.platform() === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : undefined);
+const puppeteerExec = require('puppeteer'); // add at top if not already there
+const CHROME_PATH = os.platform() === 'win32'
+  ? (process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe')
+  : puppeteerExec.executablePath(); // resolves to .cache/puppeteer/.../chrome via puppeteer.config.cjs
 const PROFILE_DIR = path.join(__dirname, '.chrome-profile');
 
 const IS_VISIBLE = process.env.HEADLESS === 'false';
@@ -64,6 +68,8 @@ const launchOpts = {
   defaultViewport: { width: 1366, height: 900 },
 };
 if (CHROME_PATH) launchOpts.executablePath = CHROME_PATH;
+console.log('[browser] CHROME_PATH =', CHROME_PATH);
+console.log('[browser] exists?', require('fs').existsSync(CHROME_PATH));
 _browser = await puppeteer.launch(launchOpts);
   _browser.on('disconnected', () => { _browser = null; });
   return _browser;
