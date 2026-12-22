@@ -116,7 +116,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.1',
+    version: '4.5.2',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -695,6 +695,7 @@ async function getAllowedHosts() {
     'vikingfile.com', 'gadgetsweb.xyz',
     'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com',
     'workers.dev', 'r2.dev',
+    'kmhd.net', 'links.kmhd.me',
   ]);
   for (const site of sites) {
     for (const seed of site.seeds || []) {
@@ -761,7 +762,7 @@ app.get('/debug/links', async (req, res) => {
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href');
       const text = $(el).text().replace(/\s+/g, ' ').trim();
-      if (href && !isBlockedUrl(href) && (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch|internal|pixeldrain/i.test(href))) {
+      if (href && !isBlockedUrl(href) && (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch|internal|pixeldrain|kmhd/i.test(href))) {
         links.push({ text: text.slice(0, 120), href });
       }
     });
@@ -823,7 +824,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.1\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.2\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 

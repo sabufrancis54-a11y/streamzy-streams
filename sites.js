@@ -14,6 +14,12 @@ const SHARED_EMBED_HOSTS = [
   'mega.nz', 'mediafire.com', '1fichier.com', 'instadl.rest',
 ];
 
+const KATMOVIEHD_EMBED_HOSTS = [
+  ...SHARED_EMBED_HOSTS,
+  'kmhd.net',
+  'links.kmhd.me',
+];
+
 module.exports = [
   {
     id: 'mallumv',
@@ -71,9 +77,8 @@ module.exports = [
   {
     id: 'katmoviehd',
     name: 'KatMovieHD',
-    skipInSearch: true,
     seeds: ['https://new3.katmoviehd.top', 'https://katmoviehd.top'],
     searchPaths: ['/?s={q}', '/search/{q}'],
-    embedHosts: SHARED_EMBED_HOSTS,
+    embedHosts: KATMOVIEHD_EMBED_HOSTS,
   },
 ];
