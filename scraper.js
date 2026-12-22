@@ -124,8 +124,10 @@ function cleanTitle(rawTitle, pageUrl = '') {
   return cleaned;
 }
 
-async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
-  if (!url || isBlockedUrl(url)) return { html: '', finalUrl: url, reason: 'blocked-or-empty-url' };
+async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = true } = {}) {
+  if (!url || isBlockedUrl(url)) {
+    return { html: '', finalUrl: url, reason: 'blocked-or-empty-url', rendererUsed: false };
+  }
 
   let lastReason = 'request-failed';
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -136,13 +138,17 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
       const isCfError =
         /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(html);
       if (!isBlockedUrl(finalUrl) && html.length > 400 && !isCfError) {
-        return { html, finalUrl, reason: 'ok' };
+        return { html, finalUrl, reason: 'ok', rendererUsed: false };
       }
       lastReason = isCfError ? 'cf-challenge-or-5xx' : `short-html-${html.length}`;
     } catch (err) {
       lastReason = err.message || 'http-error';
     }
     if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
+  }
+
+  if (!allowRenderer) {
+    return { html: '', finalUrl: url, reason: `${lastReason}-renderer-skipped`, rendererUsed: false };
   }
 
   const browserlessToken = process.env.BROWSERLESS_TOKEN;
@@ -155,7 +161,7 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
         { timeout: 20000 }
       );
       const html = String(r.data || '');
-      if (html) return { html, finalUrl: url, reason: 'browserless-ok' };
+      if (html) return { html, finalUrl: url, reason: 'browserless-ok', rendererUsed: true };
     } catch (_) {}
   }
 
@@ -167,11 +173,11 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
         timeout: 20000,
       });
       const html = String(r.data || '');
-      if (html) return { html, finalUrl: url, reason: 'scrapingbee-ok' };
+      if (html) return { html, finalUrl: url, reason: 'scrapingbee-ok', rendererUsed: true };
     } catch (_) {}
   }
 
-  return { html: '', finalUrl: url, reason: lastReason };
+  return { html: '', finalUrl: url, reason: lastReason, rendererUsed: false };
 }
 
 function extractPosterFromEl($, el, baseUrl) {
@@ -412,7 +418,11 @@ async function getHomeSignature(baseUrl) {
   if (cached && Date.now() - cached.t < HOME_SIG_TTL) return cached.sigs;
   const sigs = new Set();
   try {
-    const { html } = await withTimeout(fetchHtmlWithFallback(baseUrl, { renderJs: false }), 6500, 'home-timeout');
+    const { html } = await withTimeout(
+      fetchHtmlWithFallback(baseUrl, { renderJs: false, allowRenderer: false }),
+      5000,
+      'home-timeout'
+    );
     if (html) {
       const $ = cheerio.load(String(html));
       const tmp = [];
@@ -455,9 +465,13 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
     const target = absoluteUrl(baseUrl, rel);
     if (!target) continue;
     try {
-      const { html } = await withTimeout(fetchHtmlWithFallback(target, { renderJs: false }), 6000, 'kmhd-fallback-timeout');
+      const { html, reason } = await withTimeout(
+        fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
+        5000,
+        'kmhd-fallback-timeout'
+      );
       if (!html) {
-        probes.push({ target, htmlLen: 0, skipped: 'empty-html', fallback: 'katmoviehd' });
+        probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html', fallback: 'katmoviehd' });
         continue;
       }
 
@@ -499,7 +513,11 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
       if (scored.length < 5) {
         for (const child of childSitemaps) {
           try {
-            const { html: cHtml } = await withTimeout(fetchHtmlWithFallback(child, { renderJs: false }), 5500, 'kmhd-child-timeout');
+            const { html: cHtml } = await withTimeout(
+              fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
+              4500,
+              'kmhd-child-timeout'
+            );
             for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
               considerLoc(m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim(), child);
             }
@@ -550,6 +568,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       : basePaths;
   const probes = [];
   let hadAnySearchHtml = false;
+  let rendererCalls = 0;
+  const MAX_SEARCH_RENDERER_CALLS = 1;
 
   for (const baseUrl of bases) {
     const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
@@ -572,17 +592,22 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
     let consecutiveEmpty = 0;
     let consecutiveSoft200 = 0;
+    let stopHost = false;
 
     for (const target of candidateUrls.slice(0, 6)) {
+      if (stopHost) break;
+      const allowRenderer = rendererCalls < MAX_SEARCH_RENDERER_CALLS;
       try {
-        const { html, reason } = await withTimeout(
-          fetchHtmlWithFallback(target, { renderJs: false }),
+        const { html, reason, rendererUsed } = await withTimeout(
+          fetchHtmlWithFallback(target, { renderJs: false, allowRenderer }),
           7000,
           'search-timeout'
         );
+        if (rendererUsed) rendererCalls += 1;
+
         if (!html) {
           consecutiveEmpty += 1;
-          probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html' });
+          probes.push({ target, htmlLen: 0, reason, rendererUsed, skipped: 'empty-html' });
           if (consecutiveEmpty >= 2) break;
           continue;
         }
@@ -610,11 +635,18 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           target,
           htmlLen: html.length,
           reason,
+          rendererUsed,
           rawCards: rawCards.length,
           overlap,
           anyQueryHit,
           skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
         });
+
+        // Budget cap: if renderer returned 0 cards on katmoviehd, stop probing more variants for this host
+        if (rendererUsed && rawCards.length === 0 && site.id === 'katmoviehd') {
+          stopHost = true;
+          break;
+        }
 
         if (isSoft200Fallback) {
           consecutiveSoft200 += 1;
@@ -660,7 +692,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     }
   }
 
-  const debug = { siteId: site.id, query, resolvedBase, bases, cacheHit: false, probes };
+  const debug = { siteId: site.id, query, resolvedBase, bases, rendererCalls, cacheHit: false, probes };
   _searchCache.set(cacheKey, { t: Date.now(), items, debug });
   return { items, debug };
 }
@@ -740,7 +772,7 @@ async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
 
 async function resolveHubCloud(url, found, responseHosts, meta = {}) {
   try {
-    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
+    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
     if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
@@ -773,7 +805,7 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
           return;
         }
         try {
-          const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(next, { renderJs: false });
+          const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(next, { renderJs: false, allowRenderer: false });
           if (isBlockedUrl(f2)) return;
           try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
           if (VIDEO_EXT_RE.test(f2)) addDirect(found, f2, { ...meta, host: parseHost(f2) });
@@ -796,7 +828,7 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
 async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
   if (depth > 2) return;
   try {
-    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
+    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
     if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
@@ -849,7 +881,7 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
     addDirect(found, url, { ...meta, host: parseHost(url) });
   } else {
     try {
-      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
+      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
       if (!isBlockedUrl(finalUrl)) {
         try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
         if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
@@ -903,7 +935,7 @@ async function extractStreams(pageUrl, site) {
   let fetchReason = 'ok';
 
   try {
-    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs: false, allowRenderer: true });
     fetchReason = reason;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
@@ -963,7 +995,7 @@ async function extractStreams(pageUrl, site) {
     });
 
     await runPool(secondaryPages.slice(0, 6), 3, async (sec) => {
-      const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false });
+      const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false, allowRenderer: false });
       if (isBlockedUrl(f2)) return;
       try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
 

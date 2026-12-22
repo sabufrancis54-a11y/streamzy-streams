@@ -116,7 +116,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.3',
+    version: '4.5.4',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -271,7 +271,7 @@ app.get('/meta/:type/:id.json', async (req, res) => {
     let poster = sanitizePoster('', baseUrl, logoUrl);
 
     try {
-      const { html } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+      const { html } = await fetchHtmlWithFallback(pageUrl, { renderJs: false, allowRenderer: false });
       const $ = cheerio.load(String(html || ''));
       const rawHeading =
         $('h1, .entry-title, .post-title, .movie-title, .mainTitle').first().text() ||
@@ -756,20 +756,38 @@ app.get('/debug/links', async (req, res) => {
   const pageUrl = req.query.url;
   if (!site || !pageUrl) return res.status(400).json({ error: 'site and url required' });
   try {
-    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+    const { html, finalUrl, reason, rendererUsed } = await fetchHtmlWithFallback(pageUrl, {
+      renderJs: false,
+      allowRenderer: true,
+    });
     const $ = cheerio.load(String(html || ''));
     const links = [];
     $('a[href]').each((_, el) => {
       const href = $(el).attr('href');
       const text = $(el).text().replace(/\s+/g, ' ').trim();
-      if (href && !isBlockedUrl(href) && (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch|internal|pixeldrain|kmhd/i.test(href))) {
+      if (
+        href &&
+        !isBlockedUrl(href) &&
+        (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch|internal|pixeldrain|kmhd/i.test(href))
+      ) {
         links.push({ text: text.slice(0, 120), href });
       }
     });
+    const iframeSrcs = [];
+    $('iframe[src], embed[src], object[data]').each((_, el) => {
+      const src = $(el).attr('src') || $(el).attr('data') || '';
+      if (src) iframeSrcs.push(src);
+    });
+    const scriptCount = $('script').length;
+    const sampleText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 600);
     res.json({
       htmlLen: String(html || '').length,
       finalUrl,
       reason,
+      rendererUsed,
+      scriptCount,
+      iframeSrcs: iframeSrcs.slice(0, 20),
+      sampleText,
       linkCount: links.length,
       links: links.slice(0, 100),
     });
@@ -830,7 +848,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.3\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.4\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 
