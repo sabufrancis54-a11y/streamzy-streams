@@ -383,7 +383,7 @@ function pickBestMatch(items, query) {
   if (!items || items.length === 0) return null;
   
   // Strip EVERYTHING except letters and numbers, lowercase
-  // This makes "Ray Gunn 2026", "Ray-Gunn", and "raygunn" all become "raygunn2026"
+  // "Ray Gunn 2026" becomes "raygunn2026"
   const cleanQuery = query.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (!cleanQuery) return null;
 
@@ -399,7 +399,7 @@ function pickBestMatch(items, query) {
     if (cleanTitle.includes(cleanQuery)) {
       score += 10;
     } else {
-      // 2. Fuzzy Character Match (Catches "ray gunn" vs "raygunn" or minor typos)
+      // 2. Fuzzy Character Match (Catches minor typos or spacing issues)
       let queryIdx = 0;
       for (let i = 0; i < cleanTitle.length && queryIdx < cleanQuery.length; i++) {
         if (cleanTitle[i] === cleanQuery[queryIdx]) {
@@ -412,7 +412,7 @@ function pickBestMatch(items, query) {
       }
     }
     
-    // 3. Bonus for shorter, more exact titles (penalizes junk/long titles with extra words)
+    // 3. Bonus for shorter, more exact titles (penalizes junk/long titles)
     if (score > 0) {
       score += Math.max(0, 5 - Math.abs(cleanTitle.length - cleanQuery.length));
     }
@@ -424,7 +424,6 @@ function pickBestMatch(items, query) {
   }
 
   // Return the best match if it scored at least 5 (substring or strong fuzzy match)
-  // This logic applies to ALL titles universally.
   return bestScore >= 5 ? best : null;
 }
 
