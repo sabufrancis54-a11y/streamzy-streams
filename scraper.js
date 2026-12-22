@@ -1,3 +1,4 @@
+// scraper.js
 'use strict';
 
 const axios = require('axios');
@@ -42,6 +43,11 @@ function isBlockedUrl(u) {
   return BLOCKED_URL_RE.test(u.trim());
 }
 
+function safeDecode(str) {
+  try { return decodeURIComponent(String(str || '')); }
+  catch (_) { return String(str || ''); }
+}
+
 function absoluteUrl(base, href) {
   if (!href) return null;
   const trimmed = String(href).trim();
@@ -55,18 +61,15 @@ function absoluteUrl(base, href) {
 }
 
 function parseHost(u) {
-  try {
-    return new URL(u).hostname.replace(/^www\./i, '');
-  } catch (_) {
-    return '';
-  }
+  try { return new URL(u).hostname.replace(/^www\./i, ''); }
+  catch (_) { return ''; }
 }
 
 function titleFromSlug(pageUrl) {
   try {
     const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
     return (
-      seg
+      safeDecode(seg)
         .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
         .replace(/[-_]+/g, ' ')
         .replace(/\s+/g, ' ')
@@ -78,7 +81,8 @@ function titleFromSlug(pageUrl) {
 }
 
 function cleanTitle(rawTitle, pageUrl = '') {
-  const cleaned = String(rawTitle || '')
+  const decoded = safeDecode(rawTitle);
+  const cleaned = decoded
     .replace(/\s+/g, ' ')
     .replace(/^(?:download|watch\s+online|stream)\s*[-–—:|]?\s*/i, '')
     .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|PikaHD|KatMovieHD).*$/i, '')
@@ -142,9 +146,9 @@ function extractPosterFromEl($, el, baseUrl) {
     if (!raw || typeof raw !== 'string') return;
     let u = raw.trim();
     if (u.includes(',')) u = u.split(',')[0].trim().split(/\s+/)[0];
-    const bgMatch = u.match(/url\(["']?([^"')]+)["']?\)/i);
+    const bgMatch = u.match(/background(?:-image)?\s*:\s*url\(["']?([^"')]+)["']?\)/i);
     if (bgMatch) u = bgMatch[1];
-    if (!u || u.startsWith('data:')) return;
+    if (!u || u.startsWith('data:') || u.includes(':') && !/^https?:/i.test(u) && !u.startsWith('//')) return;
     const abs = absoluteUrl(baseUrl, u);
     if (!abs || BAD_POSTER_RE.test(abs)) return;
     candidates.push(abs);
@@ -198,35 +202,20 @@ function parseReleaseMeta(raw) {
   const text = String(raw || '').replace(/\s+/g, ' ').trim();
   const quality = parseQuality(text);
 
-  const sourceTag = /TRUE\s*WEB-?DL/i.test(text)
-    ? 'TRUE WEB-DL'
-    : /WEB-?DL/i.test(text)
-    ? 'WEB-DL'
-    : /WEBRip/i.test(text)
-    ? 'WEBRip'
-    : /HQ\s*HDRip/i.test(text)
-    ? 'HQ HDRip'
-    : /HDRip/i.test(text)
-    ? 'HDRip'
-    : /BluRay|BD-?Rip|BR-?Rip/i.test(text)
-    ? 'BluRay'
-    : '';
+  const sourceTag = /TRUE\s*WEB-?DL/i.test(text) ? 'TRUE WEB-DL'
+    : /WEB-?DL/i.test(text) ? 'WEB-DL'
+    : /WEBRip/i.test(text) ? 'WEBRip'
+    : /HQ\s*HDRip/i.test(text) ? 'HQ HDRip'
+    : /HDRip/i.test(text) ? 'HDRip'
+    : /BluRay|BD-?Rip|BR-?Rip/i.test(text) ? 'BluRay' : '';
 
-  const hdrTag = /DOLBY\s*VISION|\bDV\b/i.test(text)
-    ? 'DV'
-    : /HDR10\+?/i.test(text)
-    ? 'HDR10'
-    : /4K\s*SDR|\bSDR\b/i.test(text)
-    ? 'SDR'
-    : '';
+  const hdrTag = /DOLBY\s*VISION|\bDV\b/i.test(text) ? 'DV'
+    : /HDR10\+?/i.test(text) ? 'HDR10'
+    : /4K\s*SDR|\bSDR\b/i.test(text) ? 'SDR' : '';
 
-  const codecTag = /HEVC|x265/i.test(text)
-    ? 'HEVC'
-    : /AV1/i.test(text)
-    ? 'AV1'
-    : /AVC|x264/i.test(text)
-    ? 'AVC'
-    : '';
+  const codecTag = /HEVC|x265/i.test(text) ? 'HEVC'
+    : /AV1/i.test(text) ? 'AV1'
+    : /AVC|x264/i.test(text) ? 'AVC' : '';
 
   const cbfcMatch = text.match(/\bCBFC\s*(?:[-–—:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
@@ -241,32 +230,30 @@ function parseReleaseMeta(raw) {
   const langBracket = (text.match(/\[([^\]]+)\]/) || [])[1] || '';
   const langs = langBracket
     ? langBracket.replace(/\s*\+\s*/g, ' / ').trim()
-    : /malayalam/i.test(text)
-    ? 'Malayalam'
-    : /tamil/i.test(text)
-    ? 'Tamil'
-    : /hindi/i.test(text)
-    ? 'Hindi'
-    : '';
+    : /malayalam/i.test(text) ? 'Malayalam'
+    : /tamil/i.test(text) ? 'Tamil'
+    : /hindi/i.test(text) ? 'Hindi' : '';
 
-  const multiLang =
-    /MULTI\s*LANG/i.test(text) ||
-    (langs.includes('/') && langs.split('/').length >= 2);
+  const multiLang = /MULTI\s*LANG/i.test(text) || (langs.includes('/') && langs.split('/').length >= 2);
 
   return {
-    quality,
-    sourceTag,
-    hdrTag,
-    codecTag,
-    cbfc,
-    audioTag,
-    langs,
-    multiLang,
+    quality, sourceTag, hdrTag, codecTag, cbfc, audioTag, langs, multiLang,
     hasEsub: /\bESub\b/i.test(text),
     untouched: /\bUNTOUCHED\b/i.test(text),
     size: parseSizeLabel(text),
     sizeBytes: parseSizeBytes(text),
   };
+}
+
+function matchesQuery(title, pageUrl, query) {
+  const qTokens = String(query || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(' ')
+    .filter((t) => t.length >= 2);
+  if (!qTokens.length) return true;
+  const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+  return qTokens.some((t) => hay.includes(t));
 }
 
 async function searchSite(site, query = '') {
@@ -309,15 +296,12 @@ async function searchSite(site, query = '') {
         if (!pageUrl || seenUrls.has(pageUrl)) return;
         let pathname = '';
         try { pathname = new URL(pageUrl).pathname; } catch (_) { return; }
-        if (
-          /(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(
-            pathname
-          )
-        ) {
+        if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) {
           return;
         }
         const title = cleanTitle(heading || $(el).attr('title') || $(el).text() || '', pageUrl);
         if (!title || title.length < 2) return;
+        if (query && !matchesQuery(title, pageUrl, query)) return;
         const poster = extractPosterFromEl($, $(el).parent().length ? $(el).parent() : el, target);
         seenUrls.add(pageUrl);
         items.push({ title, pageUrl, poster });
@@ -333,9 +317,7 @@ async function searchSite(site, query = '') {
         if (/\/page-\d+/i.test(href)) addItem(el, href, $(el).text());
       });
 
-      const cards = $(
-        'article, .post, .item, .movie-item, .result-item, .entry, .thumb, .search-result-item, .latest-movies li'
-      ).toArray();
+      const cards = $('article, .post, .item, .movie-item, .result-item, .entry, .thumb, .search-result-item, .latest-movies li').toArray();
       for (const el of cards) {
         const $el = $(el);
         const anchor = $el.is('a')
@@ -351,7 +333,7 @@ async function searchSite(site, query = '') {
         if (items.length >= 60) break;
       }
 
-      if (items.length >= 8 && query) break;
+      if (items.length >= 5 && query) break;
     } catch (_) {}
   }
 
@@ -366,12 +348,7 @@ function collectMediaUrlsFromText(text, baseUrl) {
     raw = raw.replace(/[,;]+$/, '');
     const abs = absoluteUrl(baseUrl, raw);
     if (!abs) continue;
-    if (
-      VIDEO_EXT_RE.test(abs) ||
-      /workers\.dev|googleusercontent\.com|pixeldrain\.(dev|com)\/api\/file|pixeldrain\.(dev|com)\/u\//i.test(
-        abs
-      )
-    ) {
+    if (VIDEO_EXT_RE.test(abs) || /workers\.dev|googleusercontent\.com|pixeldrain\.(dev|com)\/api\/file|pixeldrain\.(dev|com)\/u\//i.test(abs)) {
       out.add(abs);
     }
   }

@@ -1,3 +1,4 @@
+// sites.js
 'use strict';
 
 const SHARED_EMBED_HOSTS = [
