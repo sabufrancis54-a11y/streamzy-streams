@@ -34,26 +34,11 @@ const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === 
 const IN_APP_ONLY = process.env.IN_APP_ONLY !== '0';
 
 const SITE_META = {
-mallumv: {
-name: 'MalluMV',
-description: 'Malayalam & regional releases from MalluMV — direct HTTPS streams.',
-},
-dvdplay: {
-name: 'DVDPlay',
-description: 'Movies & series mirrors from DVDPlay — direct HTTPS streams.',
-},
-movienation: {
-name: 'MovieNation',
-description: 'Multi-language releases from MovieNation — direct HTTPS streams.',
-},
-pikahd: {
-name: 'PikaHD',
-description: 'HD & 4K releases from PikaHD — direct HTTPS streams.',
-},
-katmoviehd: {
-name: 'KatMovieHD',
-description: 'Premium releases from KatMovieHD — direct HTTPS streams.',
-},
+  mallumv: { name: 'MalluMV', description: 'Malayalam & regional releases from MalluMV — direct HTTPS streams.' },
+  dvdplay: { name: 'DVDPlay', description: 'Movies & series mirrors from DVDPlay — direct HTTPS streams.' },
+  movienation: { name: 'MovieNation', description: 'Multi-language releases from MovieNation — direct HTTPS streams.' },
+  pikahd: { name: 'PikaHD', description: 'HD & 4K releases from PikaHD — direct HTTPS streams.' },
+  katmoviehd: { name: 'KatMovieHD', description: 'Premium releases from KatMovieHD — direct HTTPS streams.' },
 };
 
 function getSiteName(site) {
@@ -380,51 +365,34 @@ function titleQueryFromUrl(pageUrl) {
 }
 
 function pickBestMatch(items, query) {
-  if (!items || items.length === 0) return null;
-  
-  // Strip EVERYTHING except letters and numbers, lowercase
-  // "Ray Gunn 2026" becomes "raygunn2026"
-  const cleanQuery = query.toLowerCase().replace(/[^a-z0-9]/g, '');
-  if (!cleanQuery) return null;
+  const normQ = normTitle(query);
+  const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
+  if (!qTokens.length) return null;
 
   let best = null;
-  let bestScore = -1;
+  let bestScore = 0;
 
   for (const it of items) {
-    // Clean the site's title the exact same way
-    const cleanTitle = it.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-    let score = 0;
-    
-    // 1. Direct Substring Match (Catches "raygunn" inside "raygunn2026malayalam")
-    if (cleanTitle.includes(cleanQuery)) {
-      score += 10;
-    } else {
-      // 2. Fuzzy Character Match (Catches minor typos or spacing issues)
-      let queryIdx = 0;
-      for (let i = 0; i < cleanTitle.length && queryIdx < cleanQuery.length; i++) {
-        if (cleanTitle[i] === cleanQuery[queryIdx]) {
-          queryIdx++;
-        }
-      }
-      // If 70% or more of the query characters appear in order, it's a valid match
-      if (queryIdx >= cleanQuery.length * 0.7) {
-        score += 5;
-      }
-    }
-    
-    // 3. Bonus for shorter, more exact titles (penalizes junk/long titles)
-    if (score > 0) {
-      score += Math.max(0, 5 - Math.abs(cleanTitle.length - cleanQuery.length));
-    }
+    const normItem = normTitle(it.title);
+    const itemTokens = new Set(normItem.split(' ').filter((t) => t.length >= 2));
 
-    if (score > bestScore) {
+    let score = 0;
+    for (const t of qTokens) {
+      if (itemTokens.has(t)) score += 2;
+      else if (normItem.includes(t)) score += 1;
+    }
+    // Strong bonus for full phrase match
+    if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 4;
+    // Prefer shorter titles when scores equal (less noise)
+    if (score > bestScore || (score === bestScore && score > 0 && normItem.length < (best ? normTitle(best.title).length : 999))) {
       bestScore = score;
       best = it;
     }
   }
 
-  // Return the best match if it scored at least 5 (substring or strong fuzzy match)
-  return bestScore >= 5 ? best : null;
+  // Require at least half the query tokens matched
+  const minScore = Math.max(2, Math.ceil(qTokens.length * 0.6));
+  return bestScore >= minScore ? best : null;
 }
 
 const _dynamicAllowedHosts = new Set();
@@ -500,37 +468,62 @@ async function extractFromImdbId(imdbId, type) {
       console.log('[imdb] no cinemeta for', imdbId);
       return [];
     }
-
     const title = meta.name;
     const year = meta.year || (meta.releaseInfo || '').toString().slice(0, 4);
     const searchQueries = [title];
     if (year) searchQueries.push(`${title} ${year}`);
-
     console.log('[imdb] searching', title, year || '', 'across sites');
-
     const out = [];
+
     await Promise.allSettled(
       sites.map(async (site) => {
         try {
-          let match = null;
+          let streamsFound = false;
+          // Try up to 3 search queries (e.g., "Mutiny", "Mutiny 2026")
           for (const q of searchQueries) {
+            if (streamsFound) break;
+            
             const items = await withTimeout(searchSite(site, q), 14000);
-            match = pickBestMatch(items, title);
-            if (match) break;
+            
+            // Get the top 3 best matches instead of just 1
+            const normQ = normTitle(q);
+            const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
+            
+            const scoredItems = items.map(it => {
+              const normItem = normTitle(it.title);
+              const itemTokens = new Set(normItem.split(' ').filter((t) => t.length >= 2));
+              let score = 0;
+              for (const t of qTokens) {
+                if (itemTokens.has(t)) score += 2;
+                else if (normItem.includes(t)) score += 1;
+              }
+              if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 4;
+              return { item: it, score };
+            }).filter(x => x.score >= 2).sort((a, b) => b.score - a.score);
+
+            // Try the top 3 matches until we find streams
+            for (let i = 0; i < Math.min(3, scoredItems.length); i++) {
+              const match = scoredItems[i].item;
+              console.log(`[imdb] trying match ${i+1} on ${site.id} -> ${match.pageUrl}`);
+              
+              const { streams, responseHosts } = await withTimeout(
+                extractStreams(match.pageUrl, site),
+                28000
+              );
+              
+              if (streams && streams.length > 0) {
+                recordHosts(responseHosts);
+                streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(site) }));
+                streamsFound = true;
+                console.log(`[imdb] SUCCESS: found ${streams.length} streams on ${site.id}`);
+                break; // Stop trying other matches on this site, we got streams
+              }
+            }
+            
+            if (!streamsFound) {
+              console.log(`[imdb] no streams found on ${site.id} for ${q}`);
+            }
           }
-          if (!match) {
-            console.log('[imdb] no match on', site.id, 'for', title);
-            return;
-          }
-          console.log('[imdb] matched', site.id, '->', match.pageUrl);
-          const { streams, responseHosts } = await withTimeout(
-            extractStreams(match.pageUrl, site),
-            28000
-          );
-          recordHosts(responseHosts);
-          streams.forEach((s) =>
-            out.push({ ...s, sourceSite: getSiteName(site) })
-          );
         } catch (err) {
           console.error('[imdb]', site.id, err.message);
         }
