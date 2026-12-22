@@ -419,10 +419,10 @@ async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
       { timeout: 25000 }
     );
     const html = String(r.data || '');
-    try { responseHosts.add(new URL(url).hostname); } catch () {}
+    try { responseHosts.add(new URL(url).hostname); } catch (_) {}
     for (const u of collectMediaUrlsFromText(html, url))
       addDirect(found, u, { ...meta, host: parseHost(u) });
-  } catch () {}
+  } catch (_) {}
 }
 
 async function resolveHubCloud(url, found, responseHosts, meta = {}) {
@@ -538,7 +538,7 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
     try {
       const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
       if (!isBlockedUrl(finalUrl)) {
-        try { responseHosts.add(new URL(finalUrl).hostname); } catch () {}
+        try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
         if (VIDEO_EXT_RE.test(finalUrl))
           addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
         for (const u of collectMediaUrlsFromText(html, finalUrl))
