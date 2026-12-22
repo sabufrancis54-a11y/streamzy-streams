@@ -46,12 +46,17 @@ module.exports = [
     id: 'movienation',
     name: 'MovieNation',
     seeds: [
-      'https://moviesnation.mom',
       'https://movienation.mom',
+      'https://moviesnation.mom',
       'https://movienation.top',
       'https://movienation.site',
     ],
-    searchPaths: ['/search?q={q}', '/?s={q}', '/?q={q}'],
+    searchPaths: [
+      '/index.php?do=search&subaction=search&story={q}',
+      '/?s={q}',
+      '/search?q={q}',
+      '/?q={q}',
+    ],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {

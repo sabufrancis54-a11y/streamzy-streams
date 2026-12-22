@@ -480,7 +480,7 @@ async function extractFromImdbId(rawId, type) {
   try {
     const { imdbId, season, episode } = parseImdbStreamId(rawId);
     const cinemetaType = type === 'series' ? 'series' : 'movie';
-    const r = await axios.get(`[https://v3-cinemeta.strem.io/meta/$](https://v3-cinemeta.strem.io/meta/$){cinemetaType}/${imdbId}.json`, {
+    const r = await axios.get(`https://v3-cinemeta.strem.io/meta/${cinemetaType}/${imdbId}.json`, {
       timeout: 8000,
       validateStatus: () => true,
     });

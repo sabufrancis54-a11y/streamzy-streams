@@ -317,6 +317,84 @@ function buildQueryVariants(query) {
   return variants.slice(0, 3);
 }
 
+const _homeSigCache = new Map();
+const HOME_SIG_TTL = 15 * 60 * 1000;
+
+function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
+  const addItem = (el, href, heading) => {
+    const pageUrl = absoluteUrl(target, href);
+    if (!pageUrl || seenUrls.has(pageUrl)) return;
+    let pathname = '';
+    try { pathname = new URL(pageUrl).pathname; } catch (_) { return; }
+    if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) {
+      return;
+    }
+    const $el = $(el);
+    const rawTitle =
+      heading ||
+      $el.attr('data-title') ||
+      $el.find('.poster-title').first().text() ||
+      $el.attr('title') ||
+      $el.text() ||
+      '';
+    const title = cleanTitle(rawTitle, pageUrl);
+    if (!title || title.length < 2) return;
+    if (query && !matchesQuery(title, pageUrl, query, { strict: strictMatch })) return;
+    const poster = extractPosterFromEl($, $el.parent().length ? $el.parent() : el, target);
+    seenUrls.add(pageUrl);
+    items.push({ title, pageUrl, poster });
+  };
+
+  $('a.wp-dle-generated-card[href], a[data-title][href]').each((_, el) => {
+    addItem(el, $(el).attr('href'), $(el).attr('data-title') || $(el).find('.poster-title').first().text());
+  });
+
+  $('a[href*="/movie/"]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    if (/\/movie\/\d+\//i.test(href)) addItem(el, href, $(el).attr('data-title') || $(el).text());
+  });
+
+  $('a[href*="/page-"]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    if (/\/page-\d+/i.test(href)) addItem(el, href, $(el).attr('data-title') || $(el).text());
+  });
+
+  const cards = $('article, .post, .item, .movie-item, .result-item, .entry, .thumb, .search-result-item, .latest-movies li').toArray();
+  for (const el of cards) {
+    const $el = $(el);
+    const anchor = $el.is('a')
+      ? $el
+      : $el.find('h1 a, h2 a, h3 a, .entry-title a, .post-title a, .title a, a[href]').first();
+    if (!anchor.length) continue;
+    const heading =
+      $el.attr('data-title') ||
+      anchor.attr('data-title') ||
+      $el.find('.poster-title, h1, h2, h3, .entry-title, .post-title, .movie-title, .title').first().text() ||
+      anchor.attr('title') ||
+      anchor.text() ||
+      '';
+    addItem(anchor[0], anchor.attr('href'), heading);
+    if (items.length >= 60) break;
+  }
+}
+
+async function getHomeSignature(baseUrl) {
+  const cached = _homeSigCache.get(baseUrl);
+  if (cached && Date.now() - cached.t < HOME_SIG_TTL) return cached.sigs;
+  const sigs = new Set();
+  try {
+    const { html } = await withTimeout(fetchHtmlWithFallback(baseUrl, { renderJs: false }), 7000, 'home-timeout');
+    if (html) {
+      const $ = cheerio.load(String(html));
+      const tmp = [];
+      extractCandidateCards($, baseUrl, new Set(), '', false, tmp);
+      for (const it of tmp.slice(0, 12)) sigs.add(it.pageUrl);
+    }
+  } catch (_) {}
+  _homeSigCache.set(baseUrl, { t: Date.now(), sigs });
+  return sigs;
+}
+
 async function searchSite(site, query = '', _depth = 0) {
   const resolvedBase = await withTimeout(resolver.resolve(site), 6000, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
@@ -331,76 +409,32 @@ async function searchSite(site, query = '', _depth = 0) {
 
   const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
   const cached = _searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.t < SEARCH_TTL) return cached.items;
+  if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : 30000)) {
+    return cached.items;
+  }
 
   const items = [];
   const seenUrls = new Set();
   const paths = site.searchPaths || ['/?s={q}'];
 
-  const parseHtmlIntoItems = (html, target, strictMatch) => {
-    const $ = cheerio.load(String(html));
-    const addItem = (el, href, heading) => {
-      const pageUrl = absoluteUrl(target, href);
-      if (!pageUrl || seenUrls.has(pageUrl)) return;
-      let pathname = '';
-      try { pathname = new URL(pageUrl).pathname; } catch (_) { return; }
-      if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) {
-        return;
-      }
-      const title = cleanTitle(heading || $(el).attr('title') || $(el).text() || '', pageUrl);
-      if (!title || title.length < 2) return;
-      if (query && !matchesQuery(title, pageUrl, query, { strict: strictMatch })) return;
-      const poster = extractPosterFromEl($, $(el).parent().length ? $(el).parent() : el, target);
-      seenUrls.add(pageUrl);
-      items.push({ title, pageUrl, poster });
-    };
-
-    $('a[href*="/movie/"]').each((_, el) => {
-      const href = $(el).attr('href') || '';
-      if (/\/movie\/\d+\//i.test(href)) addItem(el, href, $(el).text());
-    });
-
-    $('a[href*="/page-"]').each((_, el) => {
-      const href = $(el).attr('href') || '';
-      if (/\/page-\d+/i.test(href)) addItem(el, href, $(el).text());
-    });
-
-    const cards = $('article, .post, .item, .movie-item, .result-item, .entry, .thumb, .search-result-item, .latest-movies li').toArray();
-    for (const el of cards) {
-      const $el = $(el);
-      const anchor = $el.is('a')
-        ? $el
-        : $el.find('h1 a, h2 a, h3 a, .entry-title a, .post-title a, .title a, a[href]').first();
-      if (!anchor.length) continue;
-      const heading =
-        $el.find('h1, h2, h3, .entry-title, .post-title, .movie-title, .title').first().text() ||
-        anchor.attr('title') ||
-        anchor.text() ||
-        '';
-      addItem(anchor[0], anchor.attr('href'), heading);
-      if (items.length >= 60) break;
-    }
-  };
-
   for (const baseUrl of bases) {
+    const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
     const candidateUrls = [];
     if (query) {
       const variants = buildQueryVariants(query);
       for (const v of variants) {
         const q = encodeURIComponent(v);
-        for (const pat of paths.slice(0, 2)) {
+        for (const pat of paths) {
           const u = absoluteUrl(baseUrl, pat.replace('{q}', q));
           if (u && !candidateUrls.includes(u)) candidateUrls.push(u);
         }
       }
     } else {
       candidateUrls.push(baseUrl);
-      if (_depth === 0) {
-        candidateUrls.push(`${baseUrl}/page/2/`);
-      }
+      if (_depth === 0) candidateUrls.push(`${baseUrl}/page/2/`);
     }
 
-    for (const target of candidateUrls.slice(0, 4)) {
+    for (const target of candidateUrls.slice(0, 8)) {
       try {
         const { html } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: false }),
@@ -408,7 +442,19 @@ async function searchSite(site, query = '', _depth = 0) {
           'search-timeout'
         );
         if (!html) continue;
-        parseHtmlIntoItems(html, target, Boolean(query));
+
+        const $ = cheerio.load(String(html));
+        const rawCards = [];
+        extractCandidateCards($, target, new Set(), '', false, rawCards);
+
+        // Reject soft-200 homepage/archive fallbacks on non-empty queries
+        if (query && homeSigs.size > 0 && rawCards.length > 0) {
+          const overlap = rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length;
+          const anyQueryHit = rawCards.some((c) => matchesQuery(c.title, c.pageUrl, query, { strict: false }));
+          if (overlap >= Math.min(6, rawCards.length) && !anyQueryHit) continue;
+        }
+
+        extractCandidateCards($, target, seenUrls, query, Boolean(query), items);
         if (items.length >= 8 && query) break;
       } catch (_) {}
     }
