@@ -1,12 +1,10 @@
 'use strict';
-
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const cheerio = require('cheerio');
-
 const sites = require('./sites');
 const resolver = require('./resolver');
 const {
@@ -20,7 +18,14 @@ const {
 } = require('./scraper');
 
 const app = express();
-app.use(cors());
+
+// Robust CORS configuration for Stremio
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
+
 app.set('trust proxy', true);
 
 app.use((req, _res, next) => {
@@ -29,6 +34,7 @@ app.use((req, _res, next) => {
 });
 
 const PORT = Number(process.env.PORT) || 7000;
+// ... (rest of your existing code)
 const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
 const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === '1';
 const IN_APP_ONLY = process.env.IN_APP_ONLY !== '0';
@@ -863,7 +869,7 @@ app.get('/configure', (req, res) => {
       <div class="overlay"></div>
       <div class="container">
         <h1>Streamzy Streams</h1>
-        <div class="badge">v4.0.0 • HDHub Style</div>
+        <div class="badge">v4.0.0 • Streamzy Streams</div>
         <p>Experience high-quality HTTP streams from 5 major sources. Optimized for 4K SDR, minimal buffering, and instant playback.</p>
         <a href="stremio://manifest.json" class="btn">Install Addon</a>
         <div class="sites">
