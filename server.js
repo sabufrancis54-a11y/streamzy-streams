@@ -405,12 +405,44 @@ app.get('/stream/:type/:id.json', async (req, res) => {
 let _allowedCache = { t: 0, set: new Set() };
 async function getAllowedHosts() {
   const now = Date.now();
-  if (now - _allowedCache.t < 60 * 1000) return new Set([..._allowedCache.set, ..._dynamicAllowedHosts]);
-  const set = new Set(['archive.org', 'pixeldrain.com', 'pixeldrain.dev', 'hubcloud.one', 'hubcloud.cx', 'hubcloud.ink', 'hubcloud.dad', 'hubcloud.mov', 'hubcloud.xyz', 'hubcloud.club', 'hubcloud.day', 'hubcloud.fans', 'gamerxyt.com', 'gdflix.dev', 'gdflix.dad', 'gdflix.io', 'vikingfile.com', 'gadgetsweb.xyz', 'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com', 'workers.dev', 'r2.dev']);
+  if (now - allowedCache.t < 60 * 1000) {
+    return new Set([..._allowedCache.set, ..._dynamicAllowedHosts]);
+  }
+  const set = new Set([
+    'archive.org',
+    'pixeldrain.com',
+    'pixeldrain.dev',
+    'hubcloud.one',
+    'hubcloud.cx',
+    'hubcloud.ink',
+    'hubcloud.dad',
+    'hubcloud.mov',
+    'hubcloud.xyz',
+    'hubcloud.club',
+    'hubcloud.day',
+    'hubcloud.fans',
+    'gamerxyt.com',
+    'gdflix.dev',
+    'gdflix.dad',
+    'gdflix.io',
+    'vikingfile.com',
+    'gadgetsweb.xyz',
+    'drive.google.com',
+    'drive.usercontent.google.com',
+    'video-downloads.googleusercontent.com',
+    'workers.dev',
+    'r2.dev',
+  ]);
   for (const site of sites) {
-    for (const seed of site.seeds || []) { try { set.add(new URL(seed).hostname); } catch () {} }
+    for (const seed of site.seeds || []) {
+      try {
+        set.add(new URL(seed).hostname);
+      } catch (_) {} // FIXED: Changed from catch () {}
+    }
     for (const h of site.embedHosts || []) set.add(h.toLowerCase());
-    try { set.add(new URL(await resolver.resolve(site)).hostname); } catch () {}
+    try {
+      set.add(new URL(await resolver.resolve(site)).hostname);
+    } catch (_) {} // FIXED: Changed from catch () {}
   }
   _allowedCache = { t: now, set };
   return new Set([...set, ..._dynamicAllowedHosts]);

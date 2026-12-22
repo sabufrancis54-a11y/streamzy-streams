@@ -3,8 +3,8 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const resolver = require('./resolver');
 
-// UNDETECTABLE HEADERS TO BYPASS CLOUDFLARE
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
 const http = axios.create({
   timeout: 20000,
   maxRedirects: 10,
@@ -315,9 +315,9 @@ async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
     const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
     const r = await axios.post(`${base}/content?token=${encodeURIComponent(token)}`, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 25000 });
     const html = String(r.data || '');
-    try { responseHosts.add(new URL(url).hostname); } catch () {}
+    try { responseHosts.add(new URL(url).hostname); } catch (_) {}
     for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { ...meta, host: parseHost(u) });
-  } catch () {}
+  } catch (_) {}
 }
 
 async function resolveHubCloud(url, found, responseHosts, meta = {}) {
@@ -340,7 +340,6 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
     const gamerMatches = html.match(/https?:\/\/gamerxyt\.com\/[^\s"'<>]+/gi) || [];
     for (const gm of gamerMatches) nextLinks.push(gm);
     
-    // FIXED: Increased limit from 8 to 50
     for (const next of [...new Set(nextLinks)].slice(0, 50)) {
       if (VIDEO_EXT_RE.test(next) || /pixeldrain.*\/api\/file/i.test(next)) {
         addDirect(found, next, { ...meta, host: parseHost(next) });
@@ -381,7 +380,6 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
       }
     });
     
-    // FIXED: Increased limit from 6 to 50
     for (const cand of candidates.slice(0, 50)) {
       if (/hubcloud\./i.test(cand)) await resolveHubCloud(cand, found, responseHosts, meta);
       else if (VIDEO_EXT_RE.test(cand)) addDirect(found, cand, { ...meta, host: parseHost(cand) });
@@ -407,7 +405,7 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
     try {
       const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
       if (!isBlockedUrl(finalUrl)) {
-        try { responseHosts.add(new URL(finalUrl).hostname); } catch () {}
+        try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
         if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
         for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
         
@@ -421,7 +419,6 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
           }
         });
         
-        // FIXED: Increased limit from 4 to 50
         for (const h of hc.slice(0, 50)) {
           if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
           else addDirect(found, h, { ...meta, host: parseHost(h) });
@@ -505,7 +502,6 @@ async function extractStreams(pageUrl, site) {
       return true;
     });
 
-    // FIXED: Increased limit from 18 to 100 to catch large files at the bottom
     for (const cand of uniqueCandidates.slice(0, 100)) {
       await resolveDownload(cand.href, found, responseHosts, cand.meta);
     }
