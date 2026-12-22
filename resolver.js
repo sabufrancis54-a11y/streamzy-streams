@@ -19,7 +19,7 @@ fs.writeFileSync(CACHE_FILE, JSON.stringify(c, null, 2));
 async function probe(url) {
 try {
 const res = await axios.get(url, {
-timeout: 12000,
+timeout: 4000,
 maxRedirects: 8,
 validateStatus: () => true,
 headers: { 'User-Agent': UA },

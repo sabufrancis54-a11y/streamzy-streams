@@ -4,7 +4,7 @@ const cheerio = require('cheerio');
 const resolver = require('./resolver');
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const http = axios.create({
-timeout: 20000,
+timeout: 8000,
 maxRedirects: 10,
 validateStatus: (s) => s >= 200 && s < 400,
 headers: {
@@ -95,7 +95,7 @@ const browserlessToken = process.env.BROWSERLESS_TOKEN;
 if (browserlessToken) {
 try {
 const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
-const r = await axios.post(`${base}/content?token=${encodeURIComponent(browserlessToken)}`, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 25000 });
+const r = await axios.post(`${base}/content?token=${encodeURIComponent(browserlessToken)}`, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 12000 });
 const html = String(r.data || '');
 if (html) return { html, finalUrl: url };
 } catch (_) {}
@@ -103,7 +103,7 @@ if (html) return { html, finalUrl: url };
 const beeKey = process.env.SCRAPINGBEE_API_KEY;
 if (beeKey) {
 try {
-const r = await axios.get('https://app.scrapingbee.com/api/v1/', { params: { api_key: beeKey, url, render_js: renderJs ? 'true' : 'false' }, timeout: 25000 });
+const r = await axios.get('https://app.scrapingbee.com/api/v1/', { params: { api_key: beeKey, url, render_js: renderJs ? 'true' : 'false' }, timeout: 12000 });
 const html = String(r.data || '');
 if (html) return { html, finalUrl: url };
 } catch (_) {}
@@ -290,7 +290,7 @@ const token = process.env.BROWSERLESS_TOKEN;
 if (!token || isBlockedUrl(url)) return;
 try {
 const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
-const r = await axios.post(`${base}/content?token=${encodeURIComponent(token)}`, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 25000 });
+const r = await axios.post(`${base}/content?token=${encodeURIComponent(token)}`, { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 } }, { timeout: 12000 });
 const html = String(r.data || '');
 try { responseHosts.add(new URL(url).hostname); } catch (_) {}
 for (const u of collectMediaUrlsFromText(html, url)) addDirect(found, u, { ...meta, host: parseHost(u) });
