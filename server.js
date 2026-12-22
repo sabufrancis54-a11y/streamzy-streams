@@ -556,8 +556,6 @@ function buildStreamObjects(s, baseUrl) {
   ];
 }
 
-  return [];
-}
 
 app.get('/stream/:type/:id.json', async (req, res) => {
   try {
