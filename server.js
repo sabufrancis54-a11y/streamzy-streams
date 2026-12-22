@@ -869,9 +869,10 @@ app.get('/configure', (req, res) => {
       <div class="overlay"></div>
       <div class="container">
         <h1>Streamzy Streams</h1>
-        <div class="badge">v4.0.0 • Streamzy Streams</div>
+        <div class="badge">v4.0.0 • HDHub Style</div>
         <p>Experience high-quality HTTP streams from 5 major sources. Optimized for 4K SDR, minimal buffering, and instant playback.</p>
-        <a href="stremio://manifest.json" class="btn">Install Addon</a>
+        <!-- FIXED: Using absolute URL for the install button -->
+        <a href="stremio://streamzy-streams-4.onrender.com/manifest.json" class="btn">Install Addon</a>
         <div class="sites">
           <span>MalluMV</span>
           <span>DVDPlay</span>
