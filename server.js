@@ -12,6 +12,7 @@ const sites = require('./sites');
 const resolver = require('./resolver');
 const {
   searchSite,
+  searchSiteWithMeta,
   extractStreams,
   clearCache,
   cleanTitle,
@@ -768,11 +769,20 @@ app.get('/debug/search', async (req, res) => {
   const site = siteById[req.query.site || 'mallumv'];
   const q = req.query.q || '';
   if (!site) return res.status(400).json({ error: 'bad site' });
+  const t0 = Date.now();
   try {
-    const items = await searchSite(site, q);
-    res.json({ count: items.length, items: items.slice(0, 20) });
+    const { items, debug } = await searchSiteWithMeta(site, q);
+    res.json({
+      count: items.length,
+      items: items.slice(0, 20),
+      debug: {
+        ...debug,
+        circuitCoolingDown: isSiteCoolingDown(site.id),
+        elapsedMs: Date.now() - t0,
+      },
+    });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.message, elapsedMs: Date.now() - t0 });
   }
 });
 

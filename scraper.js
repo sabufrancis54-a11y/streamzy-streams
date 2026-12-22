@@ -290,7 +290,7 @@ function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
   const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
   const hits = qTokens.filter((t) => hay.includes(t));
   if (strict) return hits.length === qTokens.length;
-  return hits.length >= Math.max(1, Math.ceil(qTokens.length * 0.5));
+  return hits.length >= 1;
 }
 
 function withTimeout(promise, ms, label = 'timeout') {
@@ -395,7 +395,7 @@ async function getHomeSignature(baseUrl) {
   return sigs;
 }
 
-async function searchSite(site, query = '', _depth = 0) {
+async function searchSiteWithMeta(site, query = '', _depth = 0) {
   const resolvedBase = await withTimeout(resolver.resolve(site), 6000, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
   );
@@ -410,12 +410,13 @@ async function searchSite(site, query = '', _depth = 0) {
   const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
   const cached = _searchCache.get(cacheKey);
   if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : 30000)) {
-    return cached.items;
+    return { items: cached.items, debug: { ...(cached.debug || {}), cacheHit: true } };
   }
 
   const items = [];
   const seenUrls = new Set();
   const paths = site.searchPaths || ['/?s={q}'];
+  const probes = [];
 
   for (const baseUrl of bases) {
     const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
@@ -441,25 +442,53 @@ async function searchSite(site, query = '', _depth = 0) {
           8000,
           'search-timeout'
         );
-        if (!html) continue;
+        if (!html) {
+          probes.push({ target, htmlLen: 0, skipped: 'empty-html' });
+          continue;
+        }
 
         const $ = cheerio.load(String(html));
         const rawCards = [];
         extractCandidateCards($, target, new Set(), '', false, rawCards);
 
-        // Reject soft-200 homepage/archive fallbacks on non-empty queries
-        if (query && homeSigs.size > 0 && rawCards.length > 0) {
-          const overlap = rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length;
-          const anyQueryHit = rawCards.some((c) => matchesQuery(c.title, c.pageUrl, query, { strict: false }));
-          if (overlap >= Math.min(6, rawCards.length) && !anyQueryHit) continue;
-        }
+        const overlap =
+          query && homeSigs.size > 0 && rawCards.length > 0
+            ? rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length
+            : 0;
+        const anyQueryHit = query
+          ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, query, { strict: false }))
+          : true;
 
-        extractCandidateCards($, target, seenUrls, query, Boolean(query), items);
-        if (items.length >= 8 && query) break;
-      } catch (_) {}
+        const isSoft200Fallback =
+          Boolean(query) &&
+          rawCards.length >= 6 &&
+          overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6)) &&
+          !anyQueryHit;
+
+        probes.push({
+          target,
+          htmlLen: html.length,
+          rawCards: rawCards.length,
+          overlap,
+          anyQueryHit,
+          skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
+        });
+
+        console.log(
+          `[search] ${site.id} q="${query}" target=${target} cards=${rawCards.length} overlap=${overlap} hit=${anyQueryHit} skip=${isSoft200Fallback}`
+        );
+
+        if (isSoft200Fallback) continue;
+
+        const before = items.length;
+        extractCandidateCards($, target, seenUrls, query, false, items);
+        if (items.length > before && query) break;
+      } catch (err) {
+        probes.push({ target, error: err.message });
+      }
     }
 
-    if (items.length >= 8 && query) break;
+    if (items.length >= 6 && query) break;
   }
 
   if (query && items.length === 0 && _depth === 0) {
@@ -472,7 +501,13 @@ async function searchSite(site, query = '', _depth = 0) {
     }
   }
 
-  _searchCache.set(cacheKey, { t: Date.now(), items });
+  const debug = { siteId: site.id, query, resolvedBase, bases, cacheHit: false, probes };
+  _searchCache.set(cacheKey, { t: Date.now(), items, debug });
+  return { items, debug };
+}
+
+async function searchSite(site, query = '', _depth = 0) {
+  const { items } = await searchSiteWithMeta(site, query, _depth);
   return items;
 }
 
@@ -815,6 +850,7 @@ async function extractStreams(pageUrl, site) {
 
 module.exports = {
   searchSite,
+  searchSiteWithMeta,
   extractStreams,
   clearCache,
   cleanTitle,
