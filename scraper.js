@@ -256,8 +256,21 @@ function matchesQuery(title, pageUrl, query) {
   return qTokens.some((t) => hay.includes(t));
 }
 
+function withTimeout(promise, ms, label = 'timeout') {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+
 async function searchSite(site, query = '') {
-  const baseUrl = await resolver.resolve(site);
+  const baseUrl = await withTimeout(resolver.resolve(site), 8000, 'resolve-timeout').catch(
+    () => (site.seeds && site.seeds[0]) || ''
+  );
+
+
   const cacheKey = `${site.id}|${baseUrl}|${String(query).toLowerCase()}`;
   const cached = _searchCache.get(cacheKey);
   if (cached && Date.now() - cached.t < SEARCH_TTL) return cached.items;
@@ -285,11 +298,16 @@ async function searchSite(site, query = '') {
   const items = [];
   const seenUrls = new Set();
 
-  for (const target of candidateUrls) {
+    for (const target of candidateUrls.slice(0, 2)) {
     try {
-      const { html } = await fetchHtmlWithFallback(target, { renderJs: false });
+      const { html } = await withTimeout(
+        fetchHtmlWithFallback(target, { renderJs: false }),
+        9000,
+        'search-timeout'
+      );
       if (!html) continue;
       const $ = cheerio.load(String(html));
+
 
       const addItem = (el, href, heading) => {
         const pageUrl = absoluteUrl(target, href);
@@ -336,6 +354,17 @@ async function searchSite(site, query = '') {
       if (items.length >= 5 && query) break;
     } catch (_) {}
   }
+
+  if (query && items.length === 0) {
+  const recent = await withTimeout(searchSite(site, ''), 10000, 'recent-timeout').catch(() => []);
+  for (const it of recent) {
+    if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query)) {
+      seenUrls.add(it.pageUrl);
+      items.push(it);
+    }
+  }
+}
+
 
   _searchCache.set(cacheKey, { t: Date.now(), items });
   return items;
