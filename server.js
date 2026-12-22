@@ -347,6 +347,76 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+const _siteCircuit = new Map();
+const CIRCUIT_FAIL_THRESHOLD = 2;
+const CIRCUIT_COOLDOWN_MS = 10 * 60 * 1000;
+
+function isSiteCoolingDown(siteId) {
+  const st = _siteCircuit.get(siteId);
+  if (!st) return false;
+  if (Date.now() > st.until) {
+    _siteCircuit.delete(siteId);
+    return false;
+  }
+  return true;
+}
+
+function recordSiteFailure(siteId) {
+  const st = _siteCircuit.get(siteId) || { fails: 0, until: 0 };
+  st.fails += 1;
+  if (st.fails >= CIRCUIT_FAIL_THRESHOLD) {
+    st.until = Date.now() + CIRCUIT_COOLDOWN_MS;
+    console.warn(`[circuit] cooling down ${siteId} for 10m after ${st.fails} failures`);
+  }
+  _siteCircuit.set(siteId, st);
+}
+
+function recordSiteSuccess(siteId) {
+  _siteCircuit.delete(siteId);
+}
+
+function curateStreams(streams, { maxExternalPerSite = 6, maxTotal = 45 } = {}) {
+  const deduped = [];
+  const seen = new Set();
+  for (const s of streams || []) {
+    const target = s.url || s.externalUrl || '';
+    if (!target || isBlockedUrl(target)) continue;
+    const key = `${s.sourceSite || ''}|${target}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(s);
+  }
+
+  const bySite = new Map();
+  for (const s of deduped) {
+    const key = s.sourceSite || 'Streamzy';
+    if (!bySite.has(key)) bySite.set(key, []);
+    bySite.get(key).push(s);
+  }
+
+  const buckets = [];
+  for (const [, list] of bySite.entries()) {
+    const directs = sortStreams(list.filter((x) => x.url));
+    const externals = sortStreams(list.filter((x) => !x.url && x.externalUrl)).slice(0, maxExternalPerSite);
+    buckets.push([...directs, ...externals]);
+  }
+
+  const curated = [];
+  let idx = 0;
+  let added = true;
+  while (added && curated.length < maxTotal) {
+    added = false;
+    for (const b of buckets) {
+      if (idx < b.length && curated.length < maxTotal) {
+        curated.push(b[idx]);
+        added = true;
+      }
+    }
+    idx += 1;
+  }
+  return curated;
+}
+
 async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
   const sourceLabel = getSiteName(sourceSite);
@@ -354,8 +424,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 30000);
     recordHosts(responseHosts);
     streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
+    recordSiteSuccess(sourceSite.id);
   } catch (err) {
     console.error('[cross] source', sourceSite.id, err.message);
+    recordSiteFailure(sourceSite.id);
   }
 
   const query = titleQueryFromUrl(pageUrl);
@@ -363,6 +435,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     const others = sites.filter((s) => s.id !== sourceSite.id);
     await Promise.allSettled(
       others.map(async (other) => {
+        if (isSiteCoolingDown(other.id)) {
+          console.log('[cross] circuit-skip', other.id);
+          return;
+        }
         try {
           const items = await withTimeout(searchSite(other, query), 12000);
           const matches = scoreCandidates(items, query).slice(0, 2);
@@ -371,7 +447,11 @@ async function extractAcrossSites(sourceSite, pageUrl) {
             recordHosts(responseHosts);
             streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
           }
-        } catch (_) {}
+          recordSiteSuccess(other.id);
+        } catch (err) {
+          console.error('[cross] other', other.id, err.message);
+          recordSiteFailure(other.id);
+        }
       })
     );
   }
@@ -421,6 +501,10 @@ async function extractFromImdbId(rawId, type) {
     const out = [];
     await Promise.allSettled(
       sites.map(async (site) => {
+        if (isSiteCoolingDown(site.id)) {
+          console.log('[imdb] circuit-skip', site.id);
+          return;
+        }
         try {
           const candidates = [];
           const seenPages = new Set();
@@ -455,8 +539,10 @@ async function extractFromImdbId(rawId, type) {
               }
             })
           );
+          recordSiteSuccess(site.id);
         } catch (err) {
           console.error('[imdb]', site.id, err.message);
+          recordSiteFailure(site.id);
         }
       })
     );
@@ -556,7 +642,6 @@ function buildStreamObjects(s, baseUrl) {
   ];
 }
 
-
 app.get('/stream/:type/:id.json', async (req, res) => {
   try {
     const type = req.params.type;
@@ -579,7 +664,8 @@ app.get('/stream/:type/:id.json', async (req, res) => {
       extracted = await extractAcrossSites(site, pageUrl);
     }
 
-    const streams = sortStreams(extracted).flatMap((s) => buildStreamObjects(s, baseUrl));
+    const curated = curateStreams(extracted);
+    const streams = curated.flatMap((s) => buildStreamObjects(s, baseUrl));
     console.log('[stream] returning', streams.length, 'streams for', raw);
     res.json({ streams, cacheMaxAge: 1800 });
   } catch (err) {
@@ -696,7 +782,8 @@ app.get('/debug/stream', async (req, res) => {
   if (!imdb) return res.status(400).json({ error: 'imdb required' });
   try {
     const extracted = await extractFromImdbId(imdb, type);
-    res.json({ count: extracted.length, streams: extracted.slice(0, 15) });
+    const curated = curateStreams(extracted);
+    res.json({ count: curated.length, streams: curated.slice(0, 15) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -704,6 +791,7 @@ app.get('/debug/stream', async (req, res) => {
 
 app.get('/debug/clearcache', (_req, res) => {
   clearCache();
+  _siteCircuit.clear();
   res.json({ ok: true, cleared: true });
 });
 
@@ -723,3 +811,4 @@ async function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+```[cite: 2]
