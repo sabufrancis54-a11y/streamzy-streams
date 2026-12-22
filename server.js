@@ -116,7 +116,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.0',
+    version: '4.5.1',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -777,7 +777,8 @@ app.get('/debug/search', async (req, res) => {
   if (!site) return res.status(400).json({ error: 'bad site' });
   const t0 = Date.now();
   try {
-    const { items, debug } = await searchSiteWithMeta(site, q);
+    const result = await withTimeout(searchSiteWithMeta(site, q), 26000);
+    const { items, debug } = result;
     res.json({
       count: items.length,
       items: items.slice(0, 20),
@@ -789,7 +790,14 @@ app.get('/debug/search', async (req, res) => {
       },
     });
   } catch (err) {
-    res.status(500).json({ error: err.message, elapsedMs: Date.now() - t0 });
+    res.status(err.message === 'timeout' ? 504 : 500).json({
+      error: err.message,
+      siteId: site.id,
+      query: q,
+      skipInSearch: isSiteSkipped(site),
+      circuitCoolingDown: isSiteCoolingDown(site.id),
+      elapsedMs: Date.now() - t0,
+    });
   }
 });
 
@@ -815,7 +823,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.0\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.1\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 

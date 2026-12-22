@@ -376,6 +376,17 @@ function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
     addItem(anchor[0], anchor.attr('href'), heading);
     if (items.length >= 60) break;
   }
+
+  // Browse-only fallback for slug-based themes (e.g. KatMovieHD) so search queries are never polluted
+  if (!query && items.length < 20) {
+    $('a[href^="/"]').each((_, el) => {
+      const href = $(el).attr('href') || '';
+      if (/^\/(?:category|tag|page|search|actor|genre|author|feed|katdrama|dmca|privacy|contact)\b/i.test(href)) return;
+      if (!/^\/[a-z0-9]+(?:-[a-z0-9]+){2,}\/?$/i.test(href)) return;
+      const text = ($(el).attr('title') || $(el).text() || '').replace(/\s+/g, ' ').trim();
+      if (text.length >= 8) addItem(el, href, text);
+    });
+  }
 }
 
 async function getHomeSignature(baseUrl) {
@@ -383,7 +394,7 @@ async function getHomeSignature(baseUrl) {
   if (cached && Date.now() - cached.t < HOME_SIG_TTL) return cached.sigs;
   const sigs = new Set();
   try {
-    const { html } = await withTimeout(fetchHtmlWithFallback(baseUrl, { renderJs: false }), 7000, 'home-timeout');
+    const { html } = await withTimeout(fetchHtmlWithFallback(baseUrl, { renderJs: false }), 6500, 'home-timeout');
     if (html) {
       const $ = cheerio.load(String(html));
       const tmp = [];
@@ -395,16 +406,29 @@ async function getHomeSignature(baseUrl) {
   return sigs;
 }
 
+function normalizeOrigin(u) {
+  try {
+    const parsed = new URL(String(u || '').trim());
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}`;
+  } catch (_) {
+    return String(u || '').replace(/\/+$/, '').toLowerCase();
+  }
+}
+
 async function searchSiteWithMeta(site, query = '', _depth = 0) {
-  const resolvedBase = await withTimeout(resolver.resolve(site), 6000, 'resolve-timeout').catch(
+  const resolvedBase = await withTimeout(resolver.resolve(site), 5000, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
   );
 
-  // Seeds first (e.g. movienation.mom), then resolver output, capped to 3 unique bases
+  // Deduplicate by normalized origin, capped to 3 bases
   const bases = [];
+  const seenOrigins = new Set();
   for (const u of [...(site.seeds || []), resolvedBase]) {
     const clean = String(u || '').replace(/\/+$/, '');
-    if (clean && !bases.includes(clean)) bases.push(clean);
+    const originKey = normalizeOrigin(clean);
+    if (!clean || seenOrigins.has(originKey)) continue;
+    seenOrigins.add(originKey);
+    bases.push(clean);
     if (bases.length >= 3) break;
   }
 
@@ -440,12 +464,13 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     }
 
     let consecutiveEmpty = 0;
+    let consecutiveSoft200 = 0;
 
-    for (const target of candidateUrls.slice(0, 8)) {
+    for (const target of candidateUrls.slice(0, 6)) {
       try {
         const { html } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: false }),
-          8000,
+          7000,
           'search-timeout'
         );
         if (!html) {
@@ -487,14 +512,19 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           `[search] ${site.id} q="${query}" target=${target} cards=${rawCards.length} overlap=${overlap} hit=${anyQueryHit} skip=${isSoft200Fallback}`
         );
 
+        if (isSoft200Fallback) {
+          consecutiveSoft200 += 1;
+          if (consecutiveSoft200 >= 2) break;
+          continue;
+        }
+        consecutiveSoft200 = 0;
+
         if (rawCards.length === 0) {
           consecutiveEmpty += 1;
           if (consecutiveEmpty >= 2) break;
           continue;
         }
         consecutiveEmpty = 0;
-
-        if (isSoft200Fallback) continue;
 
         const before = items.length;
         extractCandidateCards($, target, seenUrls, query, false, items);
@@ -510,7 +540,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   }
 
   if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml) {
-    const recent = await withTimeout(searchSite(site, '', 1), 9000, 'recent-timeout').catch(() => []);
+    const recent = await withTimeout(searchSite(site, '', 1), 8000, 'recent-timeout').catch(() => []);
     for (const it of recent) {
       if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query, { strict: false })) {
         seenUrls.add(it.pageUrl);

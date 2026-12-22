@@ -26,7 +26,7 @@ module.exports = [
       'https://mallumv.to',
       'https://mallumv.fyi',
     ],
-    searchPaths: ['/search.php?q={q}', '/?s={q}', '/search/{q}'],
+    searchPaths: ['/search/{q}', '/search.php?q={q}', '/?s={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -47,9 +47,9 @@ module.exports = [
     name: 'MovieNation',
     skipInSearch: true,
     seeds: [
-      'https://movienation.mom',
       'https://moviesnation.mom',
       'https://movienation.top',
+      'https://movienation.mom',
       'https://movienation.site',
     ],
     searchPaths: [
@@ -71,7 +71,8 @@ module.exports = [
   {
     id: 'katmoviehd',
     name: 'KatMovieHD',
-    seeds: ['https://new3.katmoviehd.top', 'https://katmoviehd.top', 'https://katmoviehd.nl'],
+    skipInSearch: true,
+    seeds: ['https://new3.katmoviehd.top', 'https://katmoviehd.top'],
     searchPaths: ['/?s={q}', '/search/{q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
