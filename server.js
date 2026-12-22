@@ -201,6 +201,10 @@ function looksLikeSeries(item) {
   return /\b(season|s\d{1,2}|ep\.?\s*\d+|episode|series|web\s*series|tv\s*show|complete)\b/i.test(txt);
 }
 
+function isSiteSkipped(site) {
+  return Boolean(site?.disabled || site?.skipInSearch);
+}
+
 async function catalogHandler(req, res) {
   try {
     const type = req.params.type;
@@ -209,6 +213,7 @@ async function catalogHandler(req, res) {
     const rawCatId = req.params.id.replace(/^scrape_(series_)?/, '');
     const site = siteById[rawCatId];
     if (!site) return res.json({ metas: [] });
+    if (isSiteSkipped(site)) return res.json({ metas: [], cacheMaxAge: 120 });
 
     const extra = { ...parseExtra(req.params.extra), ...req.query };
     const query = typeof extra.search === 'string' ? extra.search.trim() : '';
@@ -433,7 +438,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
 
   const query = titleQueryFromUrl(pageUrl);
   if (query) {
-    const others = sites.filter((s) => s.id !== sourceSite.id);
+    const others = sites.filter((s) => s.id !== sourceSite.id && !isSiteSkipped(s));
     await Promise.allSettled(
       others.map(async (other) => {
         if (isSiteCoolingDown(other.id)) {
@@ -497,11 +502,12 @@ async function extractFromImdbId(rawId, type) {
     if (year) searchQueries.push(`${title} ${year}`);
     if (season) searchQueries.push(`${title} S${String(season).padStart(2, '0')}`);
 
-    console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', 'across all 5 sites');
+    const activeSites = sites.filter((s) => !isSiteSkipped(s));
+    console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', `across ${activeSites.length} sites`);
 
     const out = [];
     await Promise.allSettled(
-      sites.map(async (site) => {
+      activeSites.map(async (site) => {
         if (isSiteCoolingDown(site.id)) {
           console.log('[imdb] circuit-skip', site.id);
           return;
@@ -777,6 +783,7 @@ app.get('/debug/search', async (req, res) => {
       items: items.slice(0, 20),
       debug: {
         ...debug,
+        skipInSearch: isSiteSkipped(site),
         circuitCoolingDown: isSiteCoolingDown(site.id),
         elapsedMs: Date.now() - t0,
       },

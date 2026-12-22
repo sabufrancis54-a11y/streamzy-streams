@@ -418,6 +418,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   const seenUrls = new Set();
   const paths = site.searchPaths || ['/?s={q}'];
   const probes = [];
+  let hadAnySearchHtml = false;
 
   for (const baseUrl of bases) {
     const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
@@ -438,6 +439,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       if (_depth === 0) candidateUrls.push(`${baseUrl}/page/2/`);
     }
 
+    let consecutiveEmpty = 0;
+
     for (const target of candidateUrls.slice(0, 8)) {
       try {
         const { html } = await withTimeout(
@@ -446,10 +449,13 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           'search-timeout'
         );
         if (!html) {
+          consecutiveEmpty += 1;
           probes.push({ target, htmlLen: 0, skipped: 'empty-html' });
+          if (consecutiveEmpty >= 2) break;
           continue;
         }
 
+        hadAnySearchHtml = true;
         const $ = cheerio.load(String(html));
         const rawCards = [];
         extractCandidateCards($, target, new Set(), '', false, rawCards);
@@ -481,20 +487,29 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           `[search] ${site.id} q="${query}" target=${target} cards=${rawCards.length} overlap=${overlap} hit=${anyQueryHit} skip=${isSoft200Fallback}`
         );
 
+        if (rawCards.length === 0) {
+          consecutiveEmpty += 1;
+          if (consecutiveEmpty >= 2) break;
+          continue;
+        }
+        consecutiveEmpty = 0;
+
         if (isSoft200Fallback) continue;
 
         const before = items.length;
         extractCandidateCards($, target, seenUrls, query, false, items);
         if (items.length > before && query) break;
       } catch (err) {
+        consecutiveEmpty += 1;
         probes.push({ target, error: err.message });
+        if (consecutiveEmpty >= 2) break;
       }
     }
 
     if (items.length > 0 && query) break;
   }
 
-  if (query && items.length === 0 && _depth === 0) {
+  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml) {
     const recent = await withTimeout(searchSite(site, '', 1), 9000, 'recent-timeout').catch(() => []);
     for (const it of recent) {
       if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query, { strict: false })) {

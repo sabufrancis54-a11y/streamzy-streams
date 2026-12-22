@@ -45,6 +45,7 @@ module.exports = [
   {
     id: 'movienation',
     name: 'MovieNation',
+    skipInSearch: true,
     seeds: [
       'https://movienation.mom',
       'https://moviesnation.mom',
