@@ -138,7 +138,6 @@ app.get('/stream/:type/:id.json', async (req, res) => {
         name: `[${s.sourceSite}] ${s.quality || 'HD'} ${s.size || ''} ${s.mirrorLabel || ''}`,
         title: `${s.releaseTitle || title} | ${s.quality || 'Auto'} | ${s.size || 'N/A'}`,
         url: url,
-        // No subtitles or extra metadata to prevent watermarks/text overlays
         behaviorHints: {
           bingeGroup: `adult-scraper-${s.host}`
         }
