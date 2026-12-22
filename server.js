@@ -760,6 +760,126 @@ app.get('/debug/stream', async (req, res) => {
   }
 });
 
+app.get('/configure', (req, res) => {
+  const html = `
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Streamzy Streams Configuration</title>
+      <style>
+        :root {
+          --primary: #e50914;
+          --bg-dark: #141414;
+          --glass: rgba(20, 20, 20, 0.85);
+        }
+        body {
+          margin: 0;
+          padding: 0;
+          font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+          background: url('https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?q=80&w=2669&auto=format&fit=crop') no-repeat center center fixed;
+          background-size: cover;
+          color: #ffffff;
+          display: flex;
+          justify-content: center;
+          align-items: center;
+          min-height: 100vh;
+        }
+        .overlay {
+          position: absolute;
+          top: 0; left: 0; right: 0; bottom: 0;
+          background: radial-gradient(circle at center, transparent 0%, #000000 100%);
+          z-index: -1;
+        }
+        .container {
+          background: var(--glass);
+          backdrop-filter: blur(10px);
+          padding: 50px;
+          border-radius: 20px;
+          text-align: center;
+          max-width: 550px;
+          width: 90%;
+          box-shadow: 0 20px 50px rgba(0,0,0,0.7);
+          border: 1px solid rgba(255,255,255,0.1);
+        }
+        h1 { 
+          margin: 0 0 15px 0; 
+          font-size: 2.5em; 
+          font-weight: 700;
+          letter-spacing: 1px;
+        }
+        .badge {
+          display: inline-block;
+          background: #333;
+          color: #aaa;
+          padding: 5px 12px;
+          border-radius: 20px;
+          font-size: 0.8em;
+          margin-bottom: 25px;
+          text-transform: uppercase;
+          letter-spacing: 1px;
+        }
+        p { 
+          margin-bottom: 35px; 
+          line-height: 1.6; 
+          color: #cccccc;
+          font-size: 1.1em;
+        }
+        .btn {
+          background: var(--primary);
+          color: white;
+          padding: 18px 40px;
+          text-decoration: none;
+          border-radius: 8px;
+          font-weight: 700;
+          font-size: 1.2em;
+          transition: all 0.3s ease;
+          display: inline-block;
+          box-shadow: 0 4px 15px rgba(229, 9, 20, 0.4);
+        }
+        .btn:hover { 
+          background: #f40612; 
+          transform: translateY(-2px);
+          box-shadow: 0 6px 20px rgba(229, 9, 20, 0.6);
+        }
+        .sites {
+          margin-top: 40px;
+          padding-top: 20px;
+          border-top: 1px solid rgba(255,255,255,0.1);
+          font-size: 0.95em;
+          color: #888;
+        }
+        .sites span {
+          display: inline-block;
+          margin: 5px 8px;
+          background: rgba(255,255,255,0.05);
+          padding: 4px 10px;
+          border-radius: 4px;
+        }
+      </style>
+    </head>
+    <body>
+      <div class="overlay"></div>
+      <div class="container">
+        <h1>Streamzy Streams</h1>
+        <div class="badge">v4.0.0 • HDHub Style</div>
+        <p>Experience high-quality HTTP streams from 5 major sources. Optimized for 4K SDR, minimal buffering, and instant playback.</p>
+        <a href="stremio://manifest.json" class="btn">Install Addon</a>
+        <div class="sites">
+          <span>MalluMV</span>
+          <span>DVDPlay</span>
+          <span>MovieNation</span>
+          <span>PikaHD</span>
+          <span>KatMovieHD</span>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+  res.send(html);
+});
+
 app.get('/debug/clearcache', (_req, res) => {
   clearCache();
   res.json({ ok: true, cleared: true });
