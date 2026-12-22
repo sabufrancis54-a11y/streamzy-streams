@@ -310,7 +310,7 @@ if (abs) nextLinks.push(abs);
 });
 const gamerMatches = html.match(/https?:\/\/gamerxyt\.com\/[^\s"'<>]+/gi) || [];
 for (const gm of gamerMatches) nextLinks.push(gm);
-for (const next of [...new Set(nextLinks)].slice(0, 50)) {
+for (const next of [...new Set(nextLinks)].slice(0, 12)) {
 if (VIDEO_EXT_RE.test(next) || /pixeldrain.*\/api\/file/i.test(next)) {
 addDirect(found, next, { ...meta, host: parseHost(next) });
 continue;
@@ -347,7 +347,7 @@ const abs = absoluteUrl(finalUrl, href);
 if (abs) candidates.push(abs);
 }
 });
-for (const cand of candidates.slice(0, 50)) {
+for (const cand of candidates.slice(0, 12)) {
 if (/hubcloud\./i.test(cand)) await resolveHubCloud(cand, found, responseHosts, meta);
 else if (VIDEO_EXT_RE.test(cand)) addDirect(found, cand, { ...meta, host: parseHost(cand) });
 }
@@ -382,7 +382,7 @@ const abs = absoluteUrl(finalUrl, href);
 if (abs) hc.push(abs);
 }
 });
-for (const h of hc.slice(0, 50)) {
+for (const h of hc.slice(0, 12)) {
 if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
 else addDirect(found, h, { ...meta, host: parseHost(h) });
 }
@@ -428,7 +428,7 @@ candidates.push({ href: abs, meta });
 secondaryPages.push({ href: abs, meta });
 }
 });
-for (const sec of secondaryPages.slice(0, 10)) {
+for (const sec of secondaryPages.slice(0, 12)) {
 try {
 const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false });
 if (isBlockedUrl(f2)) continue;
@@ -455,7 +455,7 @@ if (seenHref.has(c.href)) return false;
 seenHref.add(c.href);
 return true;
 });
-for (const cand of uniqueCandidates.slice(0, 100)) {
+for (const cand of uniqueCandidates.slice(0, 25)) {
 await resolveDownload(cand.href, found, responseHosts, cand.meta);
 }
 } catch (_) {}

@@ -257,7 +257,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
   const sourceLabel = getSiteName(sourceSite);
   try {
-    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 250000);
+    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 90000);
     recordHosts(responseHosts);
     streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
   } catch (err) { console.error('[cross] source', sourceSite.id, err.message); }
@@ -266,10 +266,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     const others = sites.filter((s) => s.id !== sourceSite.id);
     await Promise.allSettled(others.map(async (other) => {
       try {
-        const items = await withTimeout(searchSite(other, query), 25000);
+        const items = await withTimeout(searchSite(other, query), 9000);
         const match = pickBestMatch(items, query);
         if (!match) return;
-        const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 250000);
+        const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 90000);
         recordHosts(responseHosts);
         streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
       } catch (_) {}
@@ -306,7 +306,7 @@ async function extractFromImdbId(imdbId, type) {
           let streamsFound = false;
           for (const q of searchQueries) {
             if (streamsFound) break;
-            const items = await withTimeout(searchSite(site, q), 25000);
+            const items = await withTimeout(searchSite(site, q), 9000);
             
             const normQ = normTitle(q);
             const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
@@ -322,10 +322,10 @@ async function extractFromImdbId(imdbId, type) {
               return { item: it, score };
             }).filter(x => x.score >= 2).sort((a, b) => b.score - a.score);
 
-            for (let i = 0; i < Math.min(3, scoredItems.length); i++) {
+            for (let i = 0; i < Math.min(1, scoredItems.length); i++) {
               const match = scoredItems[i].item;
               console.log(`[imdb] trying match ${i+1} on ${site.id} -> ${match.pageUrl}`);
-              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 250000);
+              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 90000);
               if (streams && streams.length > 0) {
                 recordHosts(responseHosts);
                 streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(site) }));
