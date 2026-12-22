@@ -4,17 +4,25 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const resolver = require('./resolver');
 
-const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const http = axios.create({
-  timeout: 18000,
-  maxRedirects: 8,
+  timeout: 20000,
+  maxRedirects: 10,
   validateStatus: (s) => s >= 200 && s < 400,
   headers: {
     'User-Agent': USER_AGENT,
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.9,ml;q=0.8',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'DNT': '1',
+    'Connection': 'keep-alive',
+    'Upgrade-Insecure-Requests': '1',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    'Cache-Control': 'max-age=0',
   },
 });
 
@@ -289,16 +297,20 @@ async function searchSite(site, query = '') {
   if (cached && Date.now() - cached.t < SEARCH_TTL) return cached.items;
 
   const candidateUrls = [];
-  if (query) {
-    const q = encodeURIComponent(query);
-    const paths = site.searchPaths || ['/?s={q}'];
-    for (const pat of paths) {
-      candidateUrls.push(absoluteUrl(baseUrl, pat.replace('{q}', q)));
-    }
-  } else {
-    candidateUrls.push(baseUrl);
-    for (const seed of site.seeds || []) candidateUrls.push(seed);
+ if (query) {
+  const paths = site.searchPaths || ['/?s={q}'];
+  // Try original query
+  for (const pat of paths) {
+    candidateUrls.push(absoluteUrl(baseUrl, pat.replace('{q}', encodeURIComponent(query))));
   }
+  // Fallback: try without spaces (e.g., "raygunn" instead of "ray gunn")
+  const noSpaceQuery = query.replace(/\s+/g, '');
+  if (noSpaceQuery !== query) {
+    for (const pat of paths) {
+      candidateUrls.push(absoluteUrl(baseUrl, pat.replace('{q}', encodeURIComponent(noSpaceQuery))));
+    }
+  }
+}
 
   const items = [];
   const seenUrls = new Set();
@@ -346,10 +358,10 @@ async function searchSite(site, query = '') {
           if (!anchor.length) continue;
           const pageUrl = absoluteUrl(target, anchor.attr('href'));
           if (!pageUrl || seenUrls.has(pageUrl)) continue;
-          if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre)/i.test(
-            new URL(pageUrl).pathname
-          ))
-            continue;
+       if (/(wp-login|telegram|dmca|privacy|contact|author|trackback)/i.test(
+  new URL(pageUrl).pathname
+))
+  continue;
           const headingText =
             $el.find('h1, h2, h3, .entry-title, .post-title, .movie-title, .title').first().text() ||
             anchor.attr('title') ||
