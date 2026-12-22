@@ -491,6 +491,7 @@ function buildStreamObjects(s, baseUrl) {
   const header = cleanTitle(s.releaseTitle || sourceName, '');
   const detailLine = tags.join(' • ');
   const bingeGroup = `streamzy-${sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${q.toLowerCase()}`;
+  const rawUrl = s.url || s.externalUrl || '';
 
   if (s.url && isPlayableMediaUrl(s.url)) {
     const isHls = /\.m3u8/i.test(s.url);
@@ -501,23 +502,21 @@ function buildStreamObjects(s, baseUrl) {
     const noRefererHosts = /pixeldrain\.(com|dev)|googleusercontent\.com|drive\.google\.com|workers\.dev/i;
     const needsReferer = !noRefererHosts.test(host);
 
-    const hints = {
-      notWebReady: true,
-      bingeGroup,
-      proxyHeaders: {
-        request: {
-          'User-Agent': USER_AGENT,
-          ...(needsReferer && host ? { Referer: `https://${host}/` } : {}),
-        },
-      },
-    };
-
     const streams = [
       {
         name: `${sourceName} • ${q}`,
         title: `${header}\n${detailLine}\nDirect HTTPS`,
         url: s.url,
-        behaviorHints: hints,
+        behaviorHints: {
+          notWebReady: true,
+          bingeGroup,
+          proxyHeaders: {
+            request: {
+              'User-Agent': USER_AGENT,
+              ...(needsReferer && host ? { Referer: `https://${host}/` } : {}),
+            },
+          },
+        },
       },
     ];
 
@@ -534,18 +533,29 @@ function buildStreamObjects(s, baseUrl) {
     return streams;
   }
 
-  if (IN_APP_ONLY) return [];
-  const extTarget = s.externalUrl || s.url;
-  if (extTarget && !isBlockedUrl(extTarget)) {
+  if (!rawUrl || isBlockedUrl(rawUrl)) return [];
+
+  if (IN_APP_ONLY) {
     return [
       {
-        name: `${sourceName} EXT • ${q}`,
-        title: `${header}\n${detailLine}\nExternal`,
-        externalUrl: extTarget,
-        behaviorHints: { bingeGroup },
+        name: `${sourceName} MIRROR • ${q}`,
+        title: `${header}\n${detailLine}\nProxy mirror`,
+        url: `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
+        behaviorHints: { notWebReady: true, bingeGroup },
       },
     ];
   }
+
+  return [
+    {
+      name: `${sourceName} EXT • ${q}`,
+      title: `${header}\n${detailLine}\nExternal download`,
+      externalUrl: rawUrl,
+      behaviorHints: { bingeGroup },
+    },
+  ];
+}
+
   return [];
 }
 
