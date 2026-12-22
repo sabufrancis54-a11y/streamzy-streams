@@ -862,4 +862,3 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
-```[cite: 8]
