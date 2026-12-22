@@ -116,7 +116,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.2',
+    version: '4.5.3',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -430,7 +430,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 30000);
     recordHosts(responseHosts);
     streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
-    recordSiteSuccess(sourceSite.id);
+    if (streams.length) recordSiteSuccess(sourceSite.id);
   } catch (err) {
     console.error('[cross] source', sourceSite.id, err.message);
     recordSiteFailure(sourceSite.id);
@@ -453,7 +453,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
             recordHosts(responseHosts);
             streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
           }
-          recordSiteSuccess(other.id);
+          if (matches.length) recordSiteSuccess(other.id);
         } catch (err) {
           console.error('[cross] other', other.id, err.message);
           recordSiteFailure(other.id);
@@ -756,7 +756,7 @@ app.get('/debug/links', async (req, res) => {
   const pageUrl = req.query.url;
   if (!site || !pageUrl) return res.status(400).json({ error: 'site and url required' });
   try {
-    const { html } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
     const $ = cheerio.load(String(html || ''));
     const links = [];
     $('a[href]').each((_, el) => {
@@ -766,7 +766,13 @@ app.get('/debug/links', async (req, res) => {
         links.push({ text: text.slice(0, 120), href });
       }
     });
-    res.json({ linkCount: links.length, links: links.slice(0, 100) });
+    res.json({
+      htmlLen: String(html || '').length,
+      finalUrl,
+      reason,
+      linkCount: links.length,
+      links: links.slice(0, 100),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -824,7 +830,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.2\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.3\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 

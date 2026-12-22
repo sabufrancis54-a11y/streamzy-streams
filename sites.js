@@ -55,7 +55,6 @@ module.exports = [
     seeds: [
       'https://moviesnation.mom',
       'https://movienation.top',
-      'https://movienation.mom',
       'https://movienation.site',
     ],
     searchPaths: [

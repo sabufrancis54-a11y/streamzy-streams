@@ -43,6 +43,7 @@ const _searchCache = new Map();
 const _streamCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
 const STREAM_TTL = 12 * 60 * 1000;
+const STREAM_EMPTY_TTL = 30 * 1000;
 
 function clearCache() {
   _searchCache.clear();
@@ -124,18 +125,25 @@ function cleanTitle(rawTitle, pageUrl = '') {
 }
 
 async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
-  if (!url || isBlockedUrl(url)) return { html: '', finalUrl: url };
+  if (!url || isBlockedUrl(url)) return { html: '', finalUrl: url, reason: 'blocked-or-empty-url' };
 
-  try {
-    const res = await http.get(url);
-    const html = String(res.data || '');
-    const finalUrl = res.request?.res?.responseUrl || url;
-    const isCfError =
-      /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(html);
-    if (!isBlockedUrl(finalUrl) && html.length > 400 && !isCfError) {
-      return { html, finalUrl };
+  let lastReason = 'request-failed';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await http.get(url);
+      const html = String(res.data || '');
+      const finalUrl = res.request?.res?.responseUrl || url;
+      const isCfError =
+        /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(html);
+      if (!isBlockedUrl(finalUrl) && html.length > 400 && !isCfError) {
+        return { html, finalUrl, reason: 'ok' };
+      }
+      lastReason = isCfError ? 'cf-challenge-or-5xx' : `short-html-${html.length}`;
+    } catch (err) {
+      lastReason = err.message || 'http-error';
     }
-  } catch (_) {}
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
+  }
 
   const browserlessToken = process.env.BROWSERLESS_TOKEN;
   if (browserlessToken) {
@@ -147,7 +155,7 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
         { timeout: 20000 }
       );
       const html = String(r.data || '');
-      if (html) return { html, finalUrl: url };
+      if (html) return { html, finalUrl: url, reason: 'browserless-ok' };
     } catch (_) {}
   }
 
@@ -159,11 +167,11 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
         timeout: 20000,
       });
       const html = String(r.data || '');
-      if (html) return { html, finalUrl: url };
+      if (html) return { html, finalUrl: url, reason: 'scrapingbee-ok' };
     } catch (_) {}
   }
 
-  return { html: '', finalUrl: url };
+  return { html: '', finalUrl: url, reason: lastReason };
 }
 
 function extractPosterFromEl($, el, baseUrl) {
@@ -282,13 +290,26 @@ function coreTokens(query) {
     .filter((t) => t.length >= 2 && !STOP_QUERY_TOKENS.has(t));
 }
 
-function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
+function tokenMatchStats(title, pageUrl, query) {
   const qTokens = coreTokens(query);
-  if (!qTokens.length) return true;
-  const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
-  const hits = qTokens.filter((t) => hay.includes(t));
-  if (strict) return hits.length === qTokens.length;
-  return hits.length >= 1;
+  if (!qTokens.length) return { hits: 0, total: 0, ratio: 1 };
+  const words = new Set(
+    `${safeDecode(title)} ${safeDecode(pageUrl)}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(' ')
+      .filter(Boolean)
+  );
+  const hits = qTokens.filter((t) => words.has(t)).length;
+  return { hits, total: qTokens.length, ratio: hits / qTokens.length };
+}
+
+function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
+  const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
+  if (total === 0) return true;
+  if (strict) return hits === total;
+  if (total === 1) return hits >= 1;
+  return ratio >= 0.5 && hits >= 2;
 }
 
 function withTimeout(promise, ms, label = 'timeout') {
@@ -375,7 +396,6 @@ function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
     if (items.length >= 60) break;
   }
 
-  // Browse-only fallback for slug-based themes (e.g. KatMovieHD) so search queries are never polluted
   if (!query && items.length < 20) {
     $('a[href^="/"]').each((_, el) => {
       const href = $(el).attr('href') || '';
@@ -413,10 +433,25 @@ function normalizeOrigin(u) {
   }
 }
 
+function remapHostIfNeeded(absUrl, preferredBaseUrl) {
+  try {
+    const u = new URL(absUrl);
+    const pref = new URL(preferredBaseUrl);
+    if (u.hostname.toLowerCase() === 'katmoviehd.top' && pref.hostname.toLowerCase() === 'new3.katmoviehd.top') {
+      u.hostname = pref.hostname;
+      u.protocol = pref.protocol;
+      return u.toString();
+    }
+  } catch (_) {}
+  return absUrl;
+}
+
 async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
   const sources = ['/post-sitemap.xml', '/sitemap_index.xml', '/feed/'];
+  const scored = [];
+
   for (const rel of sources) {
-    if (items.length >= 10) break;
+    if (scored.length >= 25) break;
     const target = absoluteUrl(baseUrl, rel);
     if (!target) continue;
     try {
@@ -431,59 +466,56 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
         const u = m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim();
         if (u) locs.add(u);
       }
-      if (!locs.size) {
-        const $ = cheerio.load(html, { xmlMode: true });
-        $('loc, link').each((_, el) => {
-          const u = ($(el).text() || $(el).attr('href') || '').trim();
-          if (u) locs.add(u);
-        });
-      }
 
       const childSitemaps = [];
       let matched = 0;
-      for (const rawLoc of locs) {
-        const abs = absoluteUrl(target, rawLoc);
-        if (!abs || seenUrls.has(abs)) continue;
+
+      const considerLoc = (rawLoc, sourceBase) => {
+        const rawAbs = absoluteUrl(sourceBase, rawLoc);
+        if (!rawAbs) return;
+        const abs = remapHostIfNeeded(rawAbs, baseUrl);
+        if (seenUrls.has(abs)) return;
         if (/sitemap.*\.xml$/i.test(abs)) {
           if (/post/i.test(abs) && childSitemaps.length < 2) childSitemaps.push(abs);
-          continue;
+          return;
         }
         let pathname = '';
-        try { pathname = new URL(abs).pathname; } catch (_) { continue; }
+        try { pathname = new URL(abs).pathname; } catch (_) { return; }
         if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) {
-          continue;
+          return;
         }
         const title = titleFromSlug(abs);
-        if (matchesQuery(title, abs, query, { strict: false })) {
+        const stats = tokenMatchStats(title, abs, query);
+        if (stats.hits >= 1 && (stats.total === 1 || stats.ratio >= 0.5)) {
           seenUrls.add(abs);
-          items.push({ title, pageUrl: abs, poster: '' });
+          scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
           matched += 1;
-          if (items.length >= 10) break;
+        }
+      };
+
+      for (const rawLoc of locs) considerLoc(rawLoc, target);
+      probes.push({ target, htmlLen: html.length, matched, fallback: 'katmoviehd' });
+
+      if (scored.length < 5) {
+        for (const child of childSitemaps) {
+          try {
+            const { html: cHtml } = await withTimeout(fetchHtmlWithFallback(child, { renderJs: false }), 5500, 'kmhd-child-timeout');
+            for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
+              considerLoc(m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim(), child);
+            }
+          } catch (_) {}
         }
       }
 
-      probes.push({ target, htmlLen: html.length, matched, fallback: 'katmoviehd' });
-      if (matched > 0) break;
-
-      for (const child of childSitemaps) {
-        if (items.length >= 10) break;
-        try {
-          const { html: cHtml } = await withTimeout(fetchHtmlWithFallback(child, { renderJs: false }), 5500, 'kmhd-child-timeout');
-          for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
-            const abs = absoluteUrl(child, m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim());
-            if (!abs || seenUrls.has(abs) || /sitemap.*\.xml$/i.test(abs)) continue;
-            const title = titleFromSlug(abs);
-            if (matchesQuery(title, abs, query, { strict: false })) {
-              seenUrls.add(abs);
-              items.push({ title, pageUrl: abs, poster: '' });
-              if (items.length >= 10) break;
-            }
-          }
-        } catch (_) {}
-      }
+      if (scored.length >= 10) break;
     } catch (err) {
       probes.push({ target, error: err.message, fallback: 'katmoviehd' });
     }
+  }
+
+  scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
+  for (const row of scored.slice(0, 10)) {
+    items.push({ title: row.title, pageUrl: row.pageUrl, poster: row.poster });
   }
 }
 
@@ -492,7 +524,6 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     () => (site.seeds && site.seeds[0]) || ''
   );
 
-  // Deduplicate by normalized origin, capped to 3 bases
   const bases = [];
   const seenOrigins = new Set();
   for (const u of [...(site.seeds || []), resolvedBase]) {
@@ -544,14 +575,14 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
     for (const target of candidateUrls.slice(0, 6)) {
       try {
-        const { html } = await withTimeout(
+        const { html, reason } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: false }),
           7000,
           'search-timeout'
         );
         if (!html) {
           consecutiveEmpty += 1;
-          probes.push({ target, htmlLen: 0, skipped: 'empty-html' });
+          probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html' });
           if (consecutiveEmpty >= 2) break;
           continue;
         }
@@ -578,15 +609,12 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
         probes.push({
           target,
           htmlLen: html.length,
+          reason,
           rawCards: rawCards.length,
           overlap,
           anyQueryHit,
           skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
         });
-
-        console.log(
-          `[search] ${site.id} q="${query}" target=${target} cards=${rawCards.length} overlap=${overlap} hit=${anyQueryHit} skip=${isSoft200Fallback}`
-        );
 
         if (isSoft200Fallback) {
           consecutiveSoft200 += 1;
@@ -865,13 +893,18 @@ async function runPool(items, concurrency, fn) {
 async function extractStreams(pageUrl, site) {
   const cacheKey = `${site.id}|${pageUrl}`;
   const cached = _streamCache.get(cacheKey);
-  if (cached && Date.now() - cached.t < STREAM_TTL) return cached.data;
+  if (cached) {
+    const ttl = cached.data?.streams?.length ? STREAM_TTL : STREAM_EMPTY_TTL;
+    if (Date.now() - cached.t < ttl) return cached.data;
+  }
 
   const responseHosts = new Set();
   const found = new Map();
+  let fetchReason = 'ok';
 
   try {
-    const { html, finalUrl } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs: false });
+    fetchReason = reason;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
     const $ = cheerio.load(String(html || ''));
@@ -972,10 +1005,12 @@ async function extractStreams(pageUrl, site) {
     await runPool(uniqueCandidates.slice(0, 12), 4, async (cand) => {
       await resolveDownload(cand.href, found, responseHosts, cand.meta);
     });
-  } catch (_) {}
+  } catch (err) {
+    fetchReason = err.message || 'extract-error';
+  }
 
   const streams = [...found.values()].map((item) => ({ ...item, sourceSite: site.name }));
-  const data = { streams, responseHosts: [...responseHosts] };
+  const data = { streams, responseHosts: [...responseHosts], fetchReason };
   _streamCache.set(cacheKey, { t: Date.now(), data });
   return data;
 }
