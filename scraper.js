@@ -181,76 +181,80 @@ const langs = langBracket ? langBracket.replace(/\s*\+\s*/g, ' / ').trim() : /ma
 const multiLang = /MULTI\s*LANG/i.test(text) || (langs.includes('/') && langs.split('/').length >= 2);
 return { quality, sourceTag, hdrTag, codecTag, cbfc, audioTag, langs, multiLang, hasEsub: /\bESub\b/i.test(text), untouched: /\bUNTOUCHED\b/i.test(text), size: parseSizeLabel(text), sizeBytes: parseSizeBytes(text) };
 }
-async function searchSite(site, query = '') {
-const baseUrl = await resolver.resolve(site);
-const cacheKey = `${site.id}|${baseUrl}|${String(query).toLowerCase()}`;
-const cached = _searchCache.get(cacheKey);
-if (cached && Date.now() - cached.t < SEARCH_TTL) return cached.items;
-const candidateUrls = [];
-if (query) {
-const paths = site.searchPaths || ['/?s={q}'];
-for (const pat of paths) {
-candidateUrls.push(absoluteUrl(baseUrl, pat.replace('{q}', encodeURIComponent(query))));
+const qCache = new Map();
+function relScore(title, q) {
+  if (!q) return 1;
+  const t = String(title).toLowerCase();
+  const parts = q.toLowerCase().split(' ').filter(function (w) { return w.length > 2; });
+  if (!parts.length) return t.indexOf(q.toLowerCase()) > -1 ? 1 : 0;
+  let n = 0;
+  for (const w of parts) if (t.indexOf(w) > -1) n++;
+  return n / parts.length;
 }
-const noSpaceQuery = query.replace(/\s+/g, '');
-if (noSpaceQuery !== query) {
-for (const pat of paths) {
-candidateUrls.push(absoluteUrl(baseUrl, pat.replace('{q}', encodeURIComponent(noSpaceQuery))));
-}
-}
-} else {
-candidateUrls.push(baseUrl);
-for (const seed of site.seeds || []) candidateUrls.push(seed);
-}
-const items = [];
-const seenUrls = new Set();
-for (const target of candidateUrls.filter(Boolean)) {
-try {
-const { html } = await fetchHtmlWithFallback(target, { renderJs: false });
-if (!html) continue;
-const $ = cheerio.load(String(html || ''));
-$('a[href*="/movie/"]').each((_, el) => {
-const href = $(el).attr('href') || '';
-const pageUrl = absoluteUrl(target, href);
-if (!pageUrl || seenUrls.has(pageUrl)) return;
-if (!/\/movie\/\d+\//i.test(pageUrl)) return;
-const title = cleanTitle($(el).text() || $(el).attr('title') || '', pageUrl);
-const poster = extractPosterFromEl($, el.parent || el, target);
-seenUrls.add(pageUrl);
-items.push({ title, pageUrl, poster });
-});
-$('a[href*="/page-"]').each((_, el) => {
-const href = $(el).attr('href') || '';
-const pageUrl = absoluteUrl(target, href);
-if (!pageUrl || seenUrls.has(pageUrl)) return;
-if (!/\/page-\d+/i.test(pageUrl)) return;
-const title = cleanTitle($(el).text() || $(el).attr('title') || '', pageUrl);
-const poster = extractPosterFromEl($, el.parent || el, target);
-seenUrls.add(pageUrl);
-items.push({ title, pageUrl, poster });
-});
-if (items.length < 5) {
-const cards = $('article, .post, .item, .movie-item, .result-item, .entry, .thumb, .search-result-item').toArray();
-for (const el of cards) {
-const $el = $(el);
-let anchor = $el.is('a') ? $el : $el.find('h1 a, h2 a, h3 a, .entry-title a, .post-title a, .title a, a[href]').first();
-if (!anchor.length) continue;
-const pageUrl = absoluteUrl(target, anchor.attr('href'));
-if (!pageUrl || seenUrls.has(pageUrl)) continue;
-if (/(wp-login|telegram|dmca|privacy|contact|author|trackback)/i.test(new URL(pageUrl).pathname)) continue;
-const headingText = $el.find('h1, h2, h3, .entry-title, .post-title, .movie-title, .title').first().text() || anchor.attr('title') || anchor.text() || '';
-const title = cleanTitle(headingText, pageUrl);
-const poster = extractPosterFromEl($, el, target);
-seenUrls.add(pageUrl);
-items.push({ title, pageUrl, poster });
-if (items.length >= 60) break;
-}
-}
-if (items.length >= 12) break;
-} catch (_) {}
-}
-_searchCache.set(cacheKey, { t: Date.now(), items });
-return items;
+async function searchSite(site, query) {
+  query = query || '';
+  const baseUrl = await resolver.resolve(site);
+  const ck = site.id + '|' + baseUrl + '|' + query.toLowerCase();
+  const c = qCache.get(ck);
+  if (c && Date.now() - c.t < 300000 && c.items.length) return c.items;
+  const targets = [];
+  const paths = site.searchPaths || ['/?s={q}'];
+  if (query) {
+    const vars = [query];
+    const ns = query.split(' ').join('');
+    if (ns !== query) vars.push(ns);
+    for (const v of vars) {
+      for (const p of paths) {
+        const u = absoluteUrl(baseUrl, p.replace('{q}', encodeURIComponent(v)));
+        if (u && targets.indexOf(u) < 0) targets.push(u);
+      }
+    }
+  } else {
+    targets.push(baseUrl);
+  }
+  let best = [];
+  let bestRel = 0;
+  for (const target of targets) {
+    const r = await fetchHtmlWithFallback(target, { renderJs: false });
+    if (!r.html) continue;
+    const $ = cheerio.load(String(r.html));
+    const items = [];
+    const seen = new Set();
+    $('a[href]').each(function (i, el) {
+      const a = $(el);
+      const u = absoluteUrl(target, a.attr('href'));
+      if (!u || seen.has(u)) return;
+      let path = '';
+      try { path = new URL(u).pathname; } catch (e) { return; }
+      if (path.length < 5) return;
+      const low = path.toLowerCase();
+      const bad = ['wp-login','telegram','dmca','privacy','contact',
+        '/category/','/tag/','/author/','/page/','feed'];
+      for (const b of bad) if (low.indexOf(b) > -1) return;
+      const txt = (a.attr('title') || a.text() || '').trim();
+      if (txt.length < 5) return;
+      seen.add(u);
+      items.push({
+        title: cleanTitle(txt, u),
+        pageUrl: u,
+        poster: extractPosterFromEl($, a.parent(), target)
+      });
+    });
+    let rel = 1;
+    if (query) {
+      let good = 0;
+      for (const it of items) if (relScore(it.title, query) >= 0.6) good++;
+      if (good === 0) continue;
+      rel = items.length ? good / items.length : 0;
+    }
+    if (rel > bestRel || (rel === bestRel && items.length > best.length)) {
+      bestRel = rel;
+      best = items;
+    }
+    if (bestRel >= 0.5 && best.length >= 3) break;
+  }
+  if (best.length) qCache.set(ck, { t: Date.now(), items: best });
+  return best;
 }
 function collectMediaUrlsFromText(text, baseUrl) {
 const out = new Set();
