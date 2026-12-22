@@ -257,7 +257,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
   const sourceLabel = getSiteName(sourceSite);
   try {
-    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 28000);
+    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 250000);
     recordHosts(responseHosts);
     streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
   } catch (err) { console.error('[cross] source', sourceSite.id, err.message); }
@@ -266,10 +266,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     const others = sites.filter((s) => s.id !== sourceSite.id);
     await Promise.allSettled(others.map(async (other) => {
       try {
-        const items = await withTimeout(searchSite(other, query), 12000);
+        const items = await withTimeout(searchSite(other, query), 25000);
         const match = pickBestMatch(items, query);
         if (!match) return;
-        const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 22000);
+        const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 250000);
         recordHosts(responseHosts);
         streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
       } catch (_) {}
@@ -306,7 +306,7 @@ async function extractFromImdbId(imdbId, type) {
           let streamsFound = false;
           for (const q of searchQueries) {
             if (streamsFound) break;
-            const items = await withTimeout(searchSite(site, q), 14000);
+            const items = await withTimeout(searchSite(site, q), 25000);
             
             const normQ = normTitle(q);
             const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
@@ -325,7 +325,7 @@ async function extractFromImdbId(imdbId, type) {
             for (let i = 0; i < Math.min(3, scoredItems.length); i++) {
               const match = scoredItems[i].item;
               console.log(`[imdb] trying match ${i+1} on ${site.id} -> ${match.pageUrl}`);
-              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 28000);
+              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 250000);
               if (streams && streams.length > 0) {
                 recordHosts(responseHosts);
                 streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(site) }));
@@ -404,14 +404,14 @@ function buildStreamObjects(s, baseUrl) {
     return streams;
   }
 
-  if (IN_APP_ONLY) return [];
+  
   const extTarget = s.externalUrl || s.url;
   if (extTarget && !isBlockedUrl(extTarget)) {
     return [{
-      name: `${sourceName} EXT • ${q}`,
+      name: `${sourceName} HTTP • ${q}`,
       title: `${header}\n${detailLine}\nExternal`,
-      externalUrl: extTarget,
-      behaviorHints: { bingeGroup },
+      url: baseUrl + '/proxy?url=' + encodeURIComponent(extTarget),
+      behaviorHints: { bingeGroup, notWebReady: true },
     }];
   }
   return [];
@@ -420,7 +420,7 @@ function buildStreamObjects(s, baseUrl) {
 app.get('/stream/:type/:id.json', async (req, res) => {
   try {
     const type = req.params.type;
-    if (type !== 'movie' && type !== 'series') return res.json({ streams: [] });
+    if (false) return res.json({ streams: [] });
     const raw = decodeURIComponent(req.params.id);
     const baseUrl = getBaseUrl(req);
     console.log('[stream] request', type, raw);
@@ -448,7 +448,7 @@ app.get('/stream/:type/:id.json', async (req, res) => {
 let _allowedCache = { t: 0, set: new Set() };
 async function getAllowedHosts() {
   const now = Date.now();
-  if (now - allowedCache.t < 60 * 1000) {
+  if (now - _allowedCache.t < 60 * 1000) {
     return new Set([..._allowedCache.set, ..._dynamicAllowedHosts]);
   }
   const set = new Set([
