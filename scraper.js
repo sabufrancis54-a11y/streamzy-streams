@@ -26,7 +26,7 @@ const VIDEO_EXT_RE = /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(?:\?|#|$)/i;
 const BLOCKED_URL_RE = /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me)(?:\/|$|\?)|^(?:tg|whatsapp|intent|mailto|javascript):/i;
 const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|banner[-_]?ad|\.svg(?:\?|$))/i;
 const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
-const FILE_HOSTS = /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|gdflix|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev/i;
+const FILE_HOSTS = /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|gdflix|kmhd|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev/i;
 const _searchCache = new Map();
 const _streamCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
@@ -381,7 +381,7 @@ const $ = cheerio.load(html);
 const hc = [];
 $('a[href]').each((_, el) => {
 const href = $(el).attr('href') || '';
-if (/hubcloud\./i.test(href) || /pixeldrain/i.test(href)) {
+if (/hubcloud\./i.test(href) || FILE_HOSTS.test(href)) {
 const abs = absoluteUrl(finalUrl, href);
 if (abs) hc.push(abs);
 }
@@ -428,7 +428,7 @@ const releaseMeta = parseReleaseMeta(`${pageTitle} ${label} ${parentText.slice(0
 const meta = { mirrorLabel: (label || parseHost(abs)).slice(0, 60), quality: releaseMeta.quality, size: releaseMeta.size, sizeBytes: releaseMeta.sizeBytes, releaseTitle: pageTitle, releaseMeta };
 if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) {
 candidates.push({ href: abs, meta });
-} else if (/\/(download|links?|get-?link|mirror|file|watch|internal)\b/i.test(abs) && !/\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(abs)) {
+} else if (/\/(download|links?|get-?link|mirror|file|watch|internal|play)\b/i.test(abs) && !/\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(abs)) {
 secondaryPages.push({ href: abs, meta });
 }
 });

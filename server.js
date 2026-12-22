@@ -467,7 +467,7 @@ async function getAllowedHosts() {
     'gamerxyt.com',
     'gdflix.dev',
     'gdflix.dad',
-    'gdflix.io',
+    'gdflix.io','gdflix.vip','kmhd.me','kmhd.net',
     'vikingfile.com',
     'gadgetsweb.xyz',
     'drive.google.com',
