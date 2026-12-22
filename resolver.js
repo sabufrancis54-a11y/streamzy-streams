@@ -37,7 +37,7 @@ async function probe(url) {
     try { origin = new URL(finalUrl).origin; } catch (_) {}
     const body = typeof res.data === 'string' ? res.data : '';
     const blocked = /just a moment|cf-browser-verification|ddos-guard/i.test(body.slice(0, 2000));
-    return { ok: res.status < 400 && !!origin && !blocked, origin, status: res.status };
+    return { ok: res.status < 400 && !!origin && !blocked && body.length > 400, origin, status: res.status };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -55,6 +55,25 @@ async function resolve(site) {
   const cache = loadCache();
   const now = Date.now();
   const cached = cache[site.id];
+  const primarySeed = (site.seeds && site.seeds[0]) || '';
+
+  // Always prefer the primary seed if it responds cleanly, avoiding stale cached mirrors
+  if (primarySeed) {
+    if (cached?.primaryCheckedAt && now - cached.primaryCheckedAt < CACHE_TTL && cached?.primaryOk && cached?.base) {
+      return cached.base;
+    }
+    const pPrimary = await probe(primarySeed);
+    if (pPrimary.ok && pPrimary.origin) {
+      cache[site.id] = {
+        base: pPrimary.origin,
+        t: now,
+        primaryCheckedAt: now,
+        primaryOk: true,
+      };
+      saveCache(cache);
+      return pPrimary.origin;
+    }
+  }
 
   if (cached?.base && now - cached.t < CACHE_TTL) {
     return cached.base;
@@ -62,15 +81,15 @@ async function resolve(site) {
   if (cached?.base) {
     const p = await probe(cached.base);
     if (p.ok && p.origin) {
-      cache[site.id] = { base: p.origin, t: now };
+      cache[site.id] = { base: p.origin, t: now, primaryCheckedAt: now, primaryOk: false };
       saveCache(cache);
       return p.origin;
     }
   }
-  for (const seed of site.seeds || []) {
+  for (const seed of (site.seeds || []).slice(1)) {
     const p = await probe(seed);
     if (p.ok && p.origin) {
-      cache[site.id] = { base: p.origin, t: now };
+      cache[site.id] = { base: p.origin, t: now, primaryCheckedAt: now, primaryOk: false };
       saveCache(cache);
       return p.origin;
     }
@@ -81,14 +100,14 @@ async function resolve(site) {
       for (const host of extractDomains(r.data)) {
         const p = await probe(`https://${host}`);
         if (p.ok && p.origin) {
-          cache[site.id] = { base: p.origin, t: now };
+          cache[site.id] = { base: p.origin, t: now, primaryCheckedAt: now, primaryOk: false };
           saveCache(cache);
           return p.origin;
         }
       }
     } catch (_) {}
   }
-  return cached?.base || (site.seeds && site.seeds[0]) || '';
+  return primarySeed || cached?.base || '';
 }
 
 async function refresh(site) {

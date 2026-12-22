@@ -400,8 +400,9 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     () => (site.seeds && site.seeds[0]) || ''
   );
 
+  // Seeds first (e.g. movienation.mom), then resolver output, capped to 3 unique bases
   const bases = [];
-  for (const u of [resolvedBase, ...(site.seeds || [])]) {
+  for (const u of [...(site.seeds || []), resolvedBase]) {
     const clean = String(u || '').replace(/\/+$/, '');
     if (clean && !bases.includes(clean)) bases.push(clean);
     if (bases.length >= 3) break;
@@ -424,8 +425,10 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (query) {
       const variants = buildQueryVariants(query);
       for (const v of variants) {
-        const q = encodeURIComponent(v);
+        const qEncoded = encodeURIComponent(v);
+        const qPlus = qEncoded.replace(/%20/g, '+');
         for (const pat of paths) {
+          const q = pat.includes('do=search') ? qPlus : qEncoded;
           const u = absoluteUrl(baseUrl, pat.replace('{q}', q));
           if (u && !candidateUrls.includes(u)) candidateUrls.push(u);
         }
@@ -488,7 +491,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       }
     }
 
-    if (items.length >= 6 && query) break;
+    if (items.length > 0 && query) break;
   }
 
   if (query && items.length === 0 && _depth === 0) {
@@ -859,3 +862,4 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
+```[cite: 8]
