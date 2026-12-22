@@ -433,17 +433,17 @@ async function getAllowedHosts() {
     'workers.dev',
     'r2.dev',
   ]);
-  for (const site of sites) {
-    for (const seed of site.seeds || []) {
-      try {
-        set.add(new URL(seed).hostname);
-      } catch (_) {} // FIXED: Changed from catch () {}
-    }
-    for (const h of site.embedHosts || []) set.add(h.toLowerCase());
-    try {
-      set.add(new URL(await resolver.resolve(site)).hostname);
-    } catch (_) {} // FIXED: Changed from catch () {}
-  }
+for (const site of sites) {
+for (const seed of site.seeds || []) {
+try {
+set.add(new URL(seed).hostname);
+} catch (_) {}
+}
+for (const h of site.embedHosts || []) set.add(h.toLowerCase());
+try {
+set.add(new URL(await resolver.resolve(site)).hostname);
+} catch (_) {}
+}
   _allowedCache = { t: now, set };
   return new Set([...set, ..._dynamicAllowedHosts]);
 }
