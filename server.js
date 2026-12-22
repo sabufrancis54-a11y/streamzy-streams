@@ -358,19 +358,62 @@ function buildStreamObjects(s, baseUrl) {
   const header = cleanTitle(s.releaseTitle || sourceName, '');
   const detailLine = tags.join(' • ');
   const bingeGroup = `streamzy-${sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${q.toLowerCase()}`;
-  
+
   if (s.url && isPlayableMediaUrl(s.url)) {
     const isHls = /\.m3u8/i.test(s.url);
     const isMkv = /\.mkv/i.test(s.url);
-    const hints = { notWebReady: isHls || isMkv, bingeGroup };
-    const needsProxy = /pixeldrain|hubcloud|gamerxyt|workers\.dev|googleusercontent/i.test(s.url);
-    const streams = [{ name: `${sourceName} • ${q}`, title: `${header}\n${detailLine}\nDirect HTTPS`, url: s.url, behaviorHints: hints }];
-    if (needsProxy) streams.push({ name: `${sourceName} PROXY • ${q}`, title: `${header}\n${detailLine}\nProxy`, url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`, behaviorHints: hints });
+
+    let host = '';
+    try { host = new URL(s.url).hostname; } catch (_) {}
+
+    // Hosts that don't need a Referer — Stremio sends only User-Agent
+    const noRefererHosts = /pixeldrain\.(com|dev)|googleusercontent\.com|drive\.google\.com|workers\.dev/i;
+    const needsReferer = !noRefererHosts.test(host);
+
+    // proxyHeaders requires notWebReady: true — Stremio's player will attach headers itself
+    const hints = {
+      notWebReady: true,
+      bingeGroup,
+      proxyHeaders: {
+        request: Object.assign(
+          { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' },
+          needsReferer ? { 'Referer': `https://${host}/` } : {}
+        ),
+      },
+    };
+
+    const streams = [{
+      name: `${sourceName} • ${q}`,
+      title: `${header}\n${detailLine}\nDirect HTTPS`,
+      url: s.url,
+      behaviorHints: hints,
+    }];
+
+    // Proxy fallback only for small files — big 4K files cannot be relayed through Render
+    const sizeBytes = s.sizeBytes || 0;
+    const tooBig = sizeBytes > 3 * 1024 * 1024 * 1024; // > 3 GB
+    const is4K = /4K|2160/i.test(q);
+    if (!tooBig && !is4K) {
+      streams.push({
+        name: `${sourceName} PROXY • ${q}`,
+        title: `${header}\n${detailLine}\nProxy fallback`,
+        url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
+        behaviorHints: { notWebReady: isHls || isMkv, bingeGroup },
+      });
+    }
     return streams;
   }
+
   if (IN_APP_ONLY) return [];
   const extTarget = s.externalUrl || s.url;
-  if (extTarget && !isBlockedUrl(extTarget)) return [{ name: `${sourceName} EXT • ${q}`, title: `${header}\n${detailLine}\nExternal`, externalUrl: extTarget, behaviorHints: { bingeGroup } }];
+  if (extTarget && !isBlockedUrl(extTarget)) {
+    return [{
+      name: `${sourceName} EXT • ${q}`,
+      title: `${header}\n${detailLine}\nExternal`,
+      externalUrl: extTarget,
+      behaviorHints: { bingeGroup },
+    }];
+  }
   return [];
 }
 
