@@ -37,10 +37,19 @@ const IMAGE_PROXY_RE =
 const BLOCKED_URL_RE =
   /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me|filesgram\.xyz)(?:\/|$|\?)|^https?:\/\/(?:www\.)?google\.[a-z.]+\/?(?:\?.*)?$|^(?:tg|whatsapp|intent|mailto|javascript):/i;
 const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|banner[-_]?ad|\.svg(\?|$))/i;
-const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
+const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled|movies?nation(?:\.mom|\.top)?|pikahd(?:\.co)?|katmoviehd)$/i;
 
 const FILE_HOSTS =
   /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io|gdlink\.(?:dev|io|pro|xyz)|appdrive\.(?:info|pro|org|pw)|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|(?:get|links)\.kmhd\.(?:eu|me|net)/i;
+
+const ANIME_MIRROR_HOSTS_RE =
+  /workers\.dev|r2\.dev|pixeldrain|gofile|vikingfile|mega\.nz|mediafire|mp4upload|streamtape|dood|filemoon|hubcloud|gdflix|animix|gogo|zoro|aniwatch|nyaa|send\.cm|terabox|streamwish|filelions|embed|player/i;
+
+const SHORTENER_PATH_RE =
+  /\/(?:go|out|redirect|r|l|link|links|get|dl|download|bypass|short|safe|watch|mirror|unlock|s)\b|[?&](?:url|u|link|go|to|redirect|r|target)=/i;
+
+const DEAD_STUB_RE =
+  /(?:file\s*(?:not\s*found|removed|deleted|expired)|404\s*not\s*found|page\s*not\s*found|login\s*required|sign\s*in|captcha|ddos-guard|access\s*denied)/i;
 
 const STOP_QUERY_TOKENS = new Set([
   'the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'to', 'for', 'with',
@@ -132,6 +141,17 @@ function absoluteUrl(base, href) {
   }
 }
 
+function unwrapRedirectTarget(absUrl) {
+  try {
+    const u = new URL(absUrl);
+    for (const key of ['url', 'u', 'link', 'go', 'to', 'redirect', 'r', 'target']) {
+      const val = u.searchParams.get(key);
+      if (val && /^https?:\/\//i.test(val) && !isBlockedUrl(val)) return val;
+    }
+  } catch (_) {}
+  return absUrl;
+}
+
 function parseHost(u) {
   try { return new URL(u).hostname.replace(/^www\./i, ''); }
   catch (_) { return ''; }
@@ -142,8 +162,10 @@ function titleFromSlug(pageUrl) {
     const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
     return (
       safeDecode(seg)
+        .replace(/^\d+-download-/, '')
         .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
         .replace(/[-_]+/g, ' ')
+        .replace(/\b[a-z]/g, (c) => c.toUpperCase())
         .replace(/\s+/g, ' ')
         .trim() || 'Untitled'
     );
@@ -163,6 +185,21 @@ function cleanTitle(rawTitle, pageUrl = '') {
     return pageUrl ? titleFromSlug(pageUrl) : 'Stream';
   }
   return cleaned;
+}
+
+function normalizeAnimeQuery(query) {
+  const raw = String(query || '').trim();
+  if (!raw) return '';
+  const epTokens = [...raw.matchAll(/\b(?:s\d{1,2}e\d{1,3}|s\d{1,2}|ep\.?\s*\d{1,3}|episode\s*\d{1,3}|batch|mkv)\b/gi)]
+    .map((m) => m[0].replace(/\s+/g, ' ').trim());
+  const cleaned = raw
+    .replace(/\b(19|20)\d{2}\b/g, ' ')
+    .replace(/\b(?:hindi|english|tamil|malayalam|telugu|dubbed|subbed|dual\s*audio|multi\s*audio|web-?dl|bluray|hevc|x265|x264|4k|1080p|720p|480p)\b/gi, ' ')
+    .replace(/[^a-z0-9]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = cleaned || raw;
+  return epTokens.length ? `${base} ${epTokens.join(' ')}`.trim() : base;
 }
 
 function isSvelteKitLoadingShell(html) {
@@ -185,7 +222,7 @@ function extractJsonLdMetadata(html, pageUrl) {
   const metaDesc =
     (raw.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
   if (metaDesc) out.description = decodeHtmlEntities(metaDesc).replace(/\s+/g, ' ').trim();
-  if (metaTitle && !/^(?:home|loading\.{0,3}|title)$/i.test(metaTitle.trim())) {
+  if (metaTitle && !/^(?:home|loading\.{0,3}|title|movies?nation(?:\.mom|\.top)?|pikahd)$/i.test(metaTitle.trim())) {
     out.title = cleanTitle(metaTitle, pageUrl);
   }
 
@@ -208,7 +245,7 @@ function extractJsonLdMetadata(html, pageUrl) {
       visit(parsed);
       for (const n of nodes) {
         const candTitle = n.headline || n.name || '';
-        if (!out.title && typeof candTitle === 'string' && !/^(?:home|loading\.{0,3}|title)$/i.test(candTitle.trim())) {
+        if (!out.title && typeof candTitle === 'string' && !/^(?:home|loading\.{0,3}|title|movies?nation(?:\.mom|\.top)?|pikahd)$/i.test(candTitle.trim())) {
           out.title = cleanTitle(candTitle, pageUrl);
         }
         const img = typeof n.image === 'string' ? n.image : n.image?.url || '';
@@ -457,11 +494,13 @@ function withTimeout(promise, ms, label = 'timeout') {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function buildQueryVariants(query) {
+function buildQueryVariants(query, siteId = '') {
   const raw = String(query || '').trim();
   if (!raw) return [''];
-  const variants = [raw];
-  const tokens = coreTokens(raw);
+  const effectiveQuery = siteId === 'pikahd' ? normalizeAnimeQuery(raw) : raw;
+  const variants = [effectiveQuery];
+  if (raw !== effectiveQuery && !variants.includes(raw)) variants.push(raw);
+  const tokens = coreTokens(effectiveQuery);
   if (tokens.length) {
     const core = tokens.join(' ');
     if (!variants.includes(core)) variants.push(core);
@@ -763,7 +802,8 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
 }
 
 async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
-  await searchSitemapIndex('pikahd', baseUrl, query, seenUrls, items, probes, {
+  const normQ = normalizeAnimeQuery(query) || query;
+  await searchSitemapIndex('pikahd', baseUrl, normQ, seenUrls, items, probes, {
     sources: ['/post-sitemap.xml', '/sitemap_index.xml', 'https://pikahd.co/post-sitemap.xml', '/feed'],
     timeoutMs: 14000,
     label: 'pikahd-fallback-timeout',
@@ -781,28 +821,31 @@ async function searchGenericSitemapFallback(siteId, baseUrl, query, seenUrls, it
 }
 
 async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
-  const tokens = coreTokens(query);
+  const effectiveQuery = site?.id === 'pikahd' ? normalizeAnimeQuery(query) || query : query;
+  const tokens = coreTokens(effectiveQuery);
   if (!tokens.length) return;
   const year = (String(query).match(/\b(19|20)\d{2}\b/) || [])[0] || '';
   const baseSlug = tokens.join('-');
   const yearCandidates = year ? [year] : ['2026', '2025', '2024'];
-  const suffixes = [
-    '',
-    '-hindi',
-    '-malayalam',
-    '-tamil',
-    '-english',
-    '-anime',
-    '-season-1',
-    ...yearCandidates.flatMap((y) => [
-      `-${y}`,
-      `-${y}-hindi`,
-      `-${y}-tamil`,
-      `-${y}-malayalam`,
-      `-${y}-english`,
-      `-${y}-hindi-english-web-dl`,
-    ]),
-  ];
+  const suffixes = site?.id === 'pikahd'
+    ? ['', '-anime', '-season-1', '-batch', '-dual-audio', '-subbed', '-dubbed']
+    : [
+        '',
+        '-hindi',
+        '-malayalam',
+        '-tamil',
+        '-english',
+        '-anime',
+        '-season-1',
+        ...yearCandidates.flatMap((y) => [
+          `-${y}`,
+          `-${y}-hindi`,
+          `-${y}-tamil`,
+          `-${y}-malayalam`,
+          `-${y}-english`,
+          `-${y}-hindi-english-web-dl`,
+        ]),
+      ];
 
   for (const baseUrl of bases.slice(0, 2)) {
     for (const sfx of suffixes) {
@@ -823,7 +866,7 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
           continue;
         }
         const title = ld.title || cleanTitle($('h1, .entry-title, .post-title, title').first().text(), finalUrl);
-        if (!matchesQuery(title, finalUrl, query, { strict: false })) continue;
+        if (!matchesQuery(title, finalUrl, effectiveQuery, { strict: false })) continue;
         seenUrls.add(finalUrl);
         items.push({ title, pageUrl: finalUrl, poster: ld.poster || '' });
         probes.push({ target: finalUrl, matched: 1, fallback: 'direct-slug' });
@@ -849,7 +892,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (bases.length >= 3) break;
   }
 
-  const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
+  const effectiveQuery = query && site.id === 'pikahd' ? normalizeAnimeQuery(query) || query : query;
+  const cacheKey = `${site.id}|${bases.join(',')}|${String(effectiveQuery).toLowerCase()}|d${_depth}`;
   const cached = _searchCache.get(cacheKey);
   if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : SEARCH_EMPTY_TTL)) {
     return { items: cached.items, debug: { ...(cached.debug || {}), cacheHit: true } };
@@ -865,10 +909,10 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   let feedHadEntries = false;
 
   for (const baseUrl of bases) {
-    const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
+    const homeSigs = effectiveQuery ? await getHomeSignature(baseUrl) : new Set();
     const candidateUrls = [];
-    if (query) {
-      const variants = buildQueryVariants(query);
+    if (effectiveQuery) {
+      const variants = buildQueryVariants(effectiveQuery, site.id);
       for (const v of variants) {
         const qEncoded = encodeURIComponent(v);
         const qPlus = qEncoded.replace(/%20/g, '+');
@@ -886,7 +930,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     let consecutiveEmpty = 0;
     let consecutiveSoft200 = 0;
 
-    for (const target of candidateUrls.slice(0, query ? 6 : 3)) {
+    for (const target of candidateUrls.slice(0, effectiveQuery ? 6 : 3)) {
       const isJsonFeed = target.includes('alt=json');
       const allowRenderer = !isJsonFeed && rendererCalls < MAX_SEARCH_RENDERER_CALLS;
       try {
@@ -908,11 +952,11 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
         if (isJsonFeed) {
           const before = items.length;
-          const okFeed = extractBloggerFeedEntries(html, target, seenUrls, query, false, items);
+          const okFeed = extractBloggerFeedEntries(html, target, seenUrls, effectiveQuery, false, items);
           const feedCount = okFeed ? items.length - before : 0;
           if (feedCount > 0) feedHadEntries = true;
           probes.push({ target, htmlLen: html.length, reason, rendererUsed, rawCards: feedCount, feed: true });
-          if (feedCount > 0 && query) break;
+          if (feedCount > 0 && effectiveQuery) break;
           continue;
         }
 
@@ -926,19 +970,19 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
         extractCandidateCards($, target, new Set(), '', false, rawCards);
 
         const overlap =
-          query && homeSigs.size > 0 && rawCards.length > 0
+          effectiveQuery && homeSigs.size > 0 && rawCards.length > 0
             ? rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length
             : 0;
-        const anyQueryHit = query
-          ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, query, { strict: false }))
+        const anyQueryHit = effectiveQuery
+          ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, effectiveQuery, { strict: false }))
           : true;
-        const explicitNoResults = Boolean(query) && hasExplicitNoResultsMarker($, html);
+        const explicitNoResults = Boolean(effectiveQuery) && hasExplicitNoResultsMarker($, html);
         const highOverlap =
-          Boolean(query) &&
+          Boolean(effectiveQuery) &&
           rawCards.length >= 6 &&
           overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
         const isSoft200Fallback =
-          Boolean(query) &&
+          Boolean(effectiveQuery) &&
           !anyQueryHit &&
           (rawCards.length === 0 || (explicitNoResults && highOverlap));
 
@@ -969,9 +1013,9 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
         consecutiveEmpty = 0;
 
         const before = items.length;
-        extractCandidateCards($, target, seenUrls, query, false, items);
-        if (items.length === before && query && rawCards.length > 0 && !explicitNoResults) {
-          const qNorm = String(query).toLowerCase().replace(/[^a-z0-9]+/g, '');
+        extractCandidateCards($, target, seenUrls, effectiveQuery, false, items);
+        if (items.length === before && effectiveQuery && rawCards.length > 0 && !explicitNoResults) {
+          const qNorm = String(effectiveQuery).toLowerCase().replace(/[^a-z0-9]+/g, '');
           const loose = rawCards.filter((c) => {
             const hay = `${c.title} ${c.pageUrl}`.toLowerCase().replace(/[^a-z0-9]+/g, '');
             return qNorm.length >= 3 && hay.includes(qNorm);
@@ -988,7 +1032,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
             items.push(c);
           }
         }
-        if (items.length > before && query) break;
+        if (items.length > before && effectiveQuery) break;
       } catch (err) {
         consecutiveEmpty += 1;
         probes.push({ target, error: err.message });
@@ -996,38 +1040,38 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       }
     }
 
-    if (items.length > 0 && query) break;
+    if (items.length > 0 && effectiveQuery) break;
   }
 
-  if (query && items.length === 0 && _depth === 0 && site.id === 'katmoviehd') {
-    await searchKatMovieHdFallback(bases[0] || resolvedBase, query, seenUrls, items, probes);
+  if (effectiveQuery && items.length === 0 && _depth === 0 && site.id === 'katmoviehd') {
+    await searchKatMovieHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
   }
 
-  if (query && items.length === 0 && _depth === 0 && site.id === 'pikahd') {
-    await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
+  if (effectiveQuery && items.length === 0 && _depth === 0 && site.id === 'pikahd') {
+    await probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes);
     if (items.length === 0) {
-      await searchPikaHdFallback(bases[0] || resolvedBase, query, seenUrls, items, probes);
+      await searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
     }
   }
 
-  if (query && items.length === 0 && _depth === 0) {
-    await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
+  if (effectiveQuery && items.length === 0 && _depth === 0) {
+    await probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes);
     if (items.length === 0 && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
-      await searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, query, seenUrls, items, probes);
+      await searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
     }
   }
 
-  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
+  if (effectiveQuery && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
     const recent = await withTimeout(searchSite(site, '', 1), 7000, 'recent-timeout').catch(() => []);
     for (const it of recent) {
-      if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query, { strict: false })) {
+      if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, effectiveQuery, { strict: false })) {
         seenUrls.add(it.pageUrl);
         items.push(it);
       }
     }
   }
 
-  const filteredItems = query
+  const filteredItems = effectiveQuery
     ? items.filter((it) => {
         if (/^\s*home\s*$/i.test(String(it.title || ''))) return false;
         try {
@@ -1038,7 +1082,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       })
     : items;
 
-  const debug = { siteId: site.id, query, resolvedBase, bases, rendererCalls, cacheHit: false, probes };
+  const debug = { siteId: site.id, query: effectiveQuery, resolvedBase, bases, rendererCalls, cacheHit: false, probes };
   _searchCache.set(cacheKey, { t: Date.now(), items: filteredItems, debug });
   return { items: filteredItems, debug };
 }
@@ -1259,20 +1303,22 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
   if (![...found.values()].some((x) => x.url)) await resolveViaBrowserless(url, found, responseHosts, meta);
 }
 
-async function resolveDownload(url, found, responseHosts, meta = {}) {
-  if (isBlockedUrl(url) || isImageOrProxyUrl(url) || ARCHIVE_EXT_RE.test(url)) return;
-  try { responseHosts.add(new URL(url).hostname); } catch (_) {}
+async function resolveDownload(url, found, responseHosts, meta = {}, siteId = '') {
+  const unwrapped = unwrapRedirectTarget(url);
+  if (isBlockedUrl(unwrapped) || isImageOrProxyUrl(unwrapped) || ARCHIVE_EXT_RE.test(unwrapped)) return;
+  try { responseHosts.add(new URL(unwrapped).hostname); } catch (_) {}
   const beforeDirect = [...found.values()].filter((x) => x.url).length;
+  let sawDeadStub = false;
 
-  if (/hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)/i.test(url) || /gamerxyt\.com/i.test(url)) {
-    await resolveHubCloud(url, found, responseHosts, meta);
-  } else if (/(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io/i.test(url)) {
-    await resolveGdflix(url, found, responseHosts, meta);
-  } else if (/gdlink\.(?:dev|io|pro|xyz)|appdrive\.(?:info|pro|org|pw)/i.test(url)) {
-    await resolveGdflix(url, found, responseHosts, meta);
-  } else if (/(?:get|links)\.kmhd\.(?:eu|me|net)/i.test(url)) {
+  if (/hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)/i.test(unwrapped) || /gamerxyt\.com/i.test(unwrapped)) {
+    await resolveHubCloud(unwrapped, found, responseHosts, meta);
+  } else if (/(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io/i.test(unwrapped)) {
+    await resolveGdflix(unwrapped, found, responseHosts, meta);
+  } else if (/gdlink\.(?:dev|io|pro|xyz)|appdrive\.(?:info|pro|org|pw)/i.test(unwrapped)) {
+    await resolveGdflix(unwrapped, found, responseHosts, meta);
+  } else if (/(?:get|links)\.kmhd\.(?:eu|me|net)/i.test(unwrapped)) {
     try {
-      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+      const { html, finalUrl } = await fetchHtmlWithFallback(unwrapped, { renderJs: false, allowRenderer: false });
       if (!isBlockedUrl(finalUrl)) {
         try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
         if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
@@ -1294,35 +1340,49 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
         }
       }
     } catch (_) {}
-  } else if (VIDEO_EXT_RE.test(url) || /pixeldrain.*\/api\/file/i.test(url) || /pixeldrain\.(dev|com)\/u\//i.test(url)) {
-    addDirect(found, url, { ...meta, host: parseHost(url) });
+  } else if (VIDEO_EXT_RE.test(unwrapped) || /pixeldrain.*\/api\/file/i.test(unwrapped) || /pixeldrain\.(dev|com)\/u\//i.test(unwrapped)) {
+    addDirect(found, unwrapped, { ...meta, host: parseHost(unwrapped) });
   } else {
     try {
-      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+      const { html, finalUrl, reason } = await fetchHtmlWithFallback(unwrapped, { renderJs: false, allowRenderer: false });
+      if (/404|not found|http-error/i.test(reason) || DEAD_STUB_RE.test(String(html || '').slice(0, 2000))) {
+        sawDeadStub = true;
+      }
       if (!isBlockedUrl(finalUrl)) {
         try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
         if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
         for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
         const $ = cheerio.load(html);
         const hc = [];
-        $('a[href]').each((_, el) => {
-          const href = $(el).attr('href') || '';
-          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\.|pixeldrain|(?:get|links)\.kmhd\./i.test(href)) {
-            const abs = absoluteUrl(finalUrl, href);
+        $('a[href], iframe[src], source[src], video[src]').each((_, el) => {
+          const href = $(el).attr('href') || $(el).attr('src') || '';
+          if (
+            /hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\.|pixeldrain|(?:get|links)\.kmhd\./i.test(href) ||
+            (siteId === 'pikahd' && ANIME_MIRROR_HOSTS_RE.test(href))
+          ) {
+            const abs = unwrapRedirectTarget(absoluteUrl(finalUrl, href) || '');
             if (abs && !isImageOrProxyUrl(abs)) hc.push(abs);
           }
         });
         for (const h of hc.slice(0, 8)) {
           if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
           else if (/(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\./i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
-          else addDirect(found, h, { ...meta, host: parseHost(h) });
+          else if (VIDEO_EXT_RE.test(h) || /workers\.dev|r2\.dev|pixeldrain/i.test(h)) addDirect(found, h, { ...meta, host: parseHost(h) });
+          else if (siteId === 'pikahd') {
+            const probed = await probeMediaOrRedirect(h, finalUrl);
+            if (probed.directUrl) addDirect(found, probed.directUrl, { ...meta, host: parseHost(probed.directUrl) });
+          }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+      sawDeadStub = true;
+    }
   }
 
   const afterDirect = [...found.values()].filter((x) => x.url).length;
-  if (afterDirect === beforeDirect) addExternal(found, url, meta);
+  if (afterDirect === beforeDirect && !(siteId === 'pikahd' && sawDeadStub)) {
+    addExternal(found, unwrapped, meta);
+  }
 }
 
 async function runPool(items, concurrency, fn) {
@@ -1356,13 +1416,11 @@ async function extractStreams(pageUrl, site) {
 
     const ld = extractJsonLdMetadata(html, finalUrl);
     const $ = cheerio.load(String(html || ''));
-    const pageTitle = ld.title || cleanTitle(
-      $('h1, .entry-title, .post-title, title, .mainTitle')
-        .first()
-        .text()
-        .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, ''),
-      finalUrl
-    );
+    const rawHeading = $('h1, .entry-title, .post-title, title, .mainTitle')
+      .first()
+      .text()
+      .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
+    const pageTitle = ld.title || cleanTitle(rawHeading, finalUrl);
 
     const secondaryPages = [];
     const candidates = [];
@@ -1370,7 +1428,7 @@ async function extractStreams(pageUrl, site) {
     const buildMeta = (abs, label, parentText) => {
       const cleanLabel = (label || '').replace(/\s+/g, ' ').trim();
       const releaseLine =
-        cleanLabel.length >= 16 && /\b(?:480p|720p|1080p|2160p|4k|bluray|web-?dl|webrip|hdrip|hevc|x264|x265|gb|mb)\b/i.test(cleanLabel)
+        cleanLabel.length >= 16 && /\b(?:480p|720p|1080p|2160p|4k|bluray|web-?dl|webrip|hdrip|hevc|x264|x265|gb|mb|s\d{1,2}e\d{1,3}|ep\.?\s*\d+)\b/i.test(cleanLabel)
           ? cleanLabel
           : pageTitle;
       const releaseMeta = parseReleaseMeta(`${releaseLine} ${cleanLabel} ${ld.description || ''} ${String(parentText || '').slice(0, 240)}`);
@@ -1406,9 +1464,12 @@ async function extractStreams(pageUrl, site) {
       const blockText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();
       const isSameOrigin = pageOrigin && abs.startsWith(pageOrigin + '/');
       const looksLikeReleaseLink =
-        /\b(?:480p|720p|1080p|2160p|4k|download|mirror|links?|get-?link|stream|watch)\b/i.test(`${label} ${blockText}`);
+        /\b(?:480p|720p|1080p|2160p|4k|download|mirror|links?|get-?link|stream|watch|ep\.?\s*\d+|batch)\b/i.test(`${label} ${blockText}`);
 
-      if (isSameOrigin && looksLikeReleaseLink && !/(category|tag|page\/\d+|search|actor|genre|author|feed|dmca|privacy|contact)/i.test(abs)) {
+      if (
+        (isSameOrigin && looksLikeReleaseLink && !/(category|tag|page\/\d+|search|actor|genre|author|feed|dmca|privacy|contact)/i.test(abs)) ||
+        (site.id === 'movienation' && SHORTENER_PATH_RE.test(abs))
+      ) {
         secondaryPages.push({ href: abs, meta: buildMeta(abs, label, blockText) });
       }
     });
@@ -1427,11 +1488,19 @@ async function extractStreams(pageUrl, site) {
         '';
       const abs = absoluteUrl(finalUrl, rawHref);
       if (!abs || isImageOrProxyUrl(abs)) return;
+      const unwrapped = unwrapRedirectTarget(abs);
       const parentText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();
       const label = $el.attr('title') || $el.text() || '';
-      const meta = buildMeta(abs, label, parentText);
-      if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) candidates.push({ href: abs, meta });
-      else if (/\/(download|links?|get-?link|mirror|file|watch|internal)\b/i.test(abs)) secondaryPages.push({ href: abs, meta });
+      const meta = buildMeta(unwrapped, label, parentText);
+      if (
+        FILE_HOSTS.test(unwrapped) ||
+        VIDEO_EXT_RE.test(unwrapped) ||
+        (site.id === 'pikahd' && ANIME_MIRROR_HOSTS_RE.test(unwrapped))
+      ) {
+        candidates.push({ href: unwrapped, meta });
+      } else if (/\/(download|links?|get-?link|mirror|file|watch|internal|go|out|redirect)\b/i.test(abs)) {
+        secondaryPages.push({ href: abs, meta });
+      }
     });
 
     for (const u of ld.urls) {
@@ -1445,7 +1514,7 @@ async function extractStreams(pageUrl, site) {
       raw = raw.replace(/[,;]+$/, '').replace(/\\u002f/gi, '/');
       const abs = absoluteUrl(finalUrl, raw);
       if (!abs || isImageOrProxyUrl(abs)) continue;
-      if (FILE_HOSTS.test(abs) && !/\/sliderr\//i.test(abs)) {
+      if ((FILE_HOSTS.test(abs) || (site.id === 'pikahd' && ANIME_MIRROR_HOSTS_RE.test(abs))) && !/\/sliderr\//i.test(abs)) {
         candidates.push({ href: abs, meta: buildMeta(abs, '', pageTitle) });
       }
     }
@@ -1455,10 +1524,16 @@ async function extractStreams(pageUrl, site) {
       if (isBlockedUrl(f2)) return;
       try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
       const $$ = cheerio.load(String(h2 || ''));
-      $$('a[href], iframe[src]').each((_, el) => {
-        const abs = absoluteUrl(f2, $$(el).attr('href') || $$(el).attr('src') || '');
+      $$('a[href], iframe[src], source[src], video[src]').each((_, el) => {
+        const raw = $$(el).attr('href') || $$(el).attr('src') || '';
+        const abs = unwrapRedirectTarget(absoluteUrl(f2, raw) || '');
         if (!abs || isImageOrProxyUrl(abs)) return;
-        if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs) || /download|mirror|cloud|drive|gofile|pixeldrain|hubcloud|kmhd/i.test(abs)) {
+        if (
+          FILE_HOSTS.test(abs) ||
+          VIDEO_EXT_RE.test(abs) ||
+          (site.id === 'pikahd' && ANIME_MIRROR_HOSTS_RE.test(abs)) ||
+          /download|mirror|cloud|drive|gofile|pixeldrain|hubcloud|kmhd/i.test(abs)
+        ) {
           candidates.push({ href: abs, meta: sec.meta });
         }
       });
@@ -1478,7 +1553,7 @@ async function extractStreams(pageUrl, site) {
     });
 
     await runPool(uniqueCandidates.slice(0, CANDIDATE_CAP), 8, async (cand) => {
-      await resolveDownload(cand.href, found, responseHosts, cand.meta);
+      await resolveDownload(cand.href, found, responseHosts, cand.meta, site.id);
     });
   } catch (err) {
     fetchReason = err.message || 'extract-error';

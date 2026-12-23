@@ -53,7 +53,7 @@ const SITE_META = {
   mallumv: { name: 'MalluMV', description: 'Malayalam & regional releases from MalluMV — direct HTTPS streams.' },
   dvdplay: { name: 'DVDPlay', description: 'Movies & series mirrors from DVDPlay — direct HTTPS streams.' },
   movienation: { name: 'MovieNation', description: 'Multi-language releases from MovieNation — direct HTTPS streams.' },
-  pikahd: { name: 'PikaHD', description: 'HD, series & anime releases from PikaHD — direct HTTPS streams.' },
+  pikahd: { name: 'PikaHD', description: 'Anime & series releases from PikaHD — direct HTTPS streams.' },
   katmoviehd: { name: 'KatMovieHD', description: 'Premium releases from KatMovieHD — direct HTTPS streams.' },
 };
 
@@ -104,7 +104,6 @@ function getBaseUrl(req) {
 }
 
 function isSiteSkipped(site) {
-  if (site?.id === 'pikahd' && process.env.DISABLE_PIKAHD_SEARCH === '1') return true;
   return Boolean(site?.disabled || site?.skipInSearch);
 }
 
@@ -525,7 +524,6 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   if (query) {
     const others = sites.filter((s) => {
       if (s.id === sourceSite.id || isSiteSkipped(s)) return false;
-      if (s.id === 'pikahd' && process.env.DISABLE_PIKAHD_SEARCH === '1') return false;
       if (s.id === 'mallumv') return true;
       return HAS_EXTERNAL_RENDERER;
     });
@@ -630,7 +628,7 @@ async function extractFromImdbId(rawId, type) {
           }
 
           const siteStreams = [];
-           await Promise.allSettled(
+          await Promise.allSettled(
             candidates.slice(0, 2).map(async (match) => {
               const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
@@ -649,7 +647,6 @@ async function extractFromImdbId(rawId, type) {
               }
             })
           );
-
 
           const hasDirect = siteStreams.some((s) => s.url && isPlayableMediaUrl(s.url));
           for (const s of siteStreams) {
