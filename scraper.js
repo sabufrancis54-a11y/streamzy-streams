@@ -30,7 +30,7 @@ const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer
 const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
 
 const FILE_HOSTS =
-  /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|gdflix|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|links\.kmhd\.me/i;
+  /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|links\.kmhd\.me/i;
 
 const STOP_QUERY_TOKENS = new Set([
   'the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'to', 'for', 'with',
@@ -170,7 +170,7 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
     try {
       const r = await axios.get('https://app.scrapingbee.com/api/v1/', {
         params: { api_key: beeKey, url, render_js: renderJs ? 'true' : 'false' },
-        timeout: 20000,
+        timeout: 25000,
       });
       const html = String(r.data || '');
       if (html) return { html, finalUrl: url, reason: 'scrapingbee-ok', rendererUsed: true };
@@ -599,8 +599,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       const allowRenderer = rendererCalls < MAX_SEARCH_RENDERER_CALLS;
       try {
         const { html, reason, rendererUsed } = await withTimeout(
-          fetchHtmlWithFallback(target, { renderJs: false, allowRenderer }),
-          7000,
+          fetchHtmlWithFallback(target, { renderJs: site.id === 'katmoviehd', allowRenderer }),
+          9000,
           'search-timeout'
         );
         if (rendererUsed) rendererCalls += 1;
@@ -642,7 +642,6 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
         });
 
-        // Budget cap: if renderer returned 0 cards on katmoviehd, stop probing more variants for this host
         if (rendererUsed && rawCards.length === 0 && site.id === 'katmoviehd') {
           stopHost = true;
           break;
@@ -875,8 +874,34 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
 
   if (/hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)/i.test(url) || /gamerxyt\.com/i.test(url)) {
     await resolveHubCloud(url, found, responseHosts, meta);
-  } else if (/gdflix/i.test(url)) {
+  } else if (/(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)/i.test(url)) {
     await resolveGdflix(url, found, responseHosts, meta);
+  } else if (/links\.kmhd\.me/i.test(url)) {
+    try {
+      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+      if (!isBlockedUrl(finalUrl)) {
+        try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
+        if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
+        for (const u of collectMediaUrlsFromText(html, finalUrl)) {
+          addDirect(found, u, { ...meta, host: parseHost(u) });
+        }
+        const $ = cheerio.load(html);
+        const nested = [];
+        $('a[href], iframe[src]').each((_, el) => {
+          const href = $(el).attr('href') || $(el).attr('src') || '';
+          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|pixeldrain|workers\.dev|gofile|drive\.google/i.test(href)) {
+            const abs = absoluteUrl(finalUrl, href);
+            if (abs && !isImageOrProxyUrl(abs)) nested.push(abs);
+          }
+        });
+        for (const n of nested.slice(0, 4)) {
+          if (/hubcloud\./i.test(n)) await resolveHubCloud(n, found, responseHosts, meta);
+          else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(n)) await resolveGdflix(n, found, responseHosts, meta);
+          else if (VIDEO_EXT_RE.test(n) || /pixeldrain.*\/api\/file/i.test(n)) addDirect(found, n, { ...meta, host: parseHost(n) });
+          else addExternal(found, n, meta);
+        }
+      }
+    } catch (_) {}
   } else if (VIDEO_EXT_RE.test(url) || /pixeldrain.*\/api\/file/i.test(url) || /pixeldrain\.(dev|com)\/u\//i.test(url)) {
     addDirect(found, url, { ...meta, host: parseHost(url) });
   } else {
@@ -892,14 +917,14 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
         const hc = [];
         $('a[href]').each((_, el) => {
           const href = $(el).attr('href') || '';
-          if (/hubcloud\.|gdflix|pixeldrain/i.test(href)) {
+          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|pixeldrain|links\.kmhd\.me/i.test(href)) {
             const abs = absoluteUrl(finalUrl, href);
             if (abs && !isImageOrProxyUrl(abs)) hc.push(abs);
           }
         });
         for (const h of hc.slice(0, 4)) {
           if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
-          else if (/gdflix/i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
+          else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
           else addDirect(found, h, { ...meta, host: parseHost(h) });
         }
       }
@@ -935,7 +960,8 @@ async function extractStreams(pageUrl, site) {
   let fetchReason = 'ok';
 
   try {
-    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs: false, allowRenderer: true });
+    const renderJs = site.id === 'katmoviehd';
+    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs, allowRenderer: true });
     fetchReason = reason;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 

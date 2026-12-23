@@ -18,6 +18,7 @@ const KATMOVIEHD_EMBED_HOSTS = [
   ...SHARED_EMBED_HOSTS,
   'kmhd.net',
   'links.kmhd.me',
+  'new12.gdflix.io',
 ];
 
 module.exports = [

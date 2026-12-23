@@ -116,7 +116,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.4',
+    version: '4.5.5',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -691,7 +691,7 @@ async function getAllowedHosts() {
     'archive.org', 'pixeldrain.com', 'pixeldrain.dev',
     'hubcloud.one', 'hubcloud.cx', 'hubcloud.ink', 'hubcloud.dad', 'hubcloud.mov',
     'hubcloud.xyz', 'hubcloud.club', 'hubcloud.day', 'hubcloud.fans',
-    'gamerxyt.com', 'gdflix.dev', 'gdflix.dad', 'gdflix.io', 'gdflix.vip',
+    'gamerxyt.com', 'gdflix.dev', 'gdflix.dad', 'gdflix.io', 'new12.gdflix.io', 'gdflix.vip',
     'vikingfile.com', 'gadgetsweb.xyz',
     'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com',
     'workers.dev', 'r2.dev',
@@ -757,7 +757,7 @@ app.get('/debug/links', async (req, res) => {
   if (!site || !pageUrl) return res.status(400).json({ error: 'site and url required' });
   try {
     const { html, finalUrl, reason, rendererUsed } = await fetchHtmlWithFallback(pageUrl, {
-      renderJs: false,
+      renderJs: site.id === 'katmoviehd' || req.query.js === '1',
       allowRenderer: true,
     });
     const $ = cheerio.load(String(html || ''));
@@ -848,7 +848,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.4\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.5\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 
@@ -861,3 +861,4 @@ async function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+```[cite: 9, 10]
