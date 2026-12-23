@@ -1,4 +1,3 @@
-// resolver.js
 'use strict';
 
 const fs = require('fs');
@@ -7,7 +6,12 @@ const axios = require('axios');
 
 const CACHE_FILE = path.join(__dirname, '.cache', 'domains.json');
 const CACHE_TTL = 10 * 60 * 1000;
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const _failUntil = new Map();
 
 function loadCache() {
   try { return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')); }
@@ -24,20 +28,19 @@ function saveCache(c) {
 async function probe(url) {
   try {
     const res = await axios.get(url, {
-      timeout: 7000,
-      maxRedirects: 8,
+      timeout: 8000,
+      maxRedirects: 6,
       validateStatus: () => true,
       headers: { 'User-Agent': UA },
     });
     const finalUrl =
       res.request?.res?.responseUrl ||
-      res.request?._redirectable?.currentUrl ||
+      res.request?._redirectable?._currentUrl ||
       url;
     let origin = null;
     try { origin = new URL(finalUrl).origin; } catch (_) {}
-    const body = typeof res.data === 'string' ? res.data : '';
-    const blocked = /just a moment|cf-browser-verification|ddos-guard/i.test(body.slice(0, 2000));
-    return { ok: res.status < 500 && !!origin && !blocked && body.length > 200, origin, status: res.status };
+    const ok = res.status >= 200 && res.status < 400 && !!origin;
+    return { ok, origin, status: res.status };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -47,48 +50,56 @@ function extractDomains(text) {
   const out = new Set();
   const re = /https?:\/\/([a-z0-9][a-z0-9.-]+\.[a-z]{2,})/gi;
   let m;
-  while ((m = re.exec(String(text))) !== null) out.add(m[1].toLowerCase());
+  while ((m = re.exec(String(text || ''))) !== null) out.add(m[1].toLowerCase());
   return [...out];
 }
 
 async function resolve(site) {
-  const cache = loadCache();
   const now = Date.now();
-  const cached = cache[site.id];
-  const seeds = Array.isArray(site.seeds) ? site.seeds.filter(Boolean) : [];
-  const primarySeed = seeds[0] || '';
+  const cooled = _failUntil.get(site.id);
+  if (cooled && now < cooled.until) {
+    return cooled.base || (site.seeds && site.seeds[0]) || '';
+  }
 
-  if (cached?.base && now - cached.t < CACHE_TTL && cached?.ok) {
+  const cache = loadCache();
+  const cached = cache[site.id];
+  if (cached && now - cached.t < CACHE_TTL && cached.base) {
     return cached.base;
   }
 
-  for (const seed of seeds) {
+  const candidates = [...(cached?.base ? [cached.base] : []), ...(site.seeds || [])];
+  for (const seed of candidates) {
     const p = await probe(seed);
     if (p.ok && p.origin) {
-      cache[site.id] = { base: p.origin, t: now, ok: true };
+      cache[site.id] = { base: p.origin, t: now };
       saveCache(cache);
+      _failUntil.delete(site.id);
       return p.origin;
     }
   }
 
   if (site.mirrorsUrl) {
     try {
-      const r = await axios.get(site.mirrorsUrl, { timeout: 10000, headers: { 'User-Agent': UA } });
+      const r = await axios.get(site.mirrorsUrl, { timeout: 7000, headers: { 'User-Agent': UA } });
       for (const host of extractDomains(r.data)) {
         const p = await probe(`https://${host}`);
         if (p.ok && p.origin) {
-          cache[site.id] = { base: p.origin, t: now, ok: true };
+          cache[site.id] = { base: p.origin, t: now };
           saveCache(cache);
+          _failUntil.delete(site.id);
           return p.origin;
         }
       }
     } catch (_) {}
   }
 
-  return primarySeed || cached?.base || '';
+  const fallback = cached?.base || (site.seeds && site.seeds[0]) || '';
+  _failUntil.set(site.id, { until: now + 60 * 1000, base: fallback });
+  return fallback;
 }
 
 async function refresh(site) {
+  _failUntil.delete(site.id);
   const cache = loadCache();
   delete cache[site.id];
   saveCache(cache);
