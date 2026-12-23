@@ -1,6 +1,7 @@
 // scraper.js
 'use strict';
 
+const https = require('https');
 const axios = require('axios');
 const cheerio = require('cheerio');
 const resolver = require('./resolver');
@@ -14,6 +15,8 @@ const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
 const MAX_SEARCH_RENDERER_CALLS = Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 2;
 const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
 
+const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
+
 const http = axios.create({
   timeout: HTTP_TIMEOUT_MS,
   maxRedirects: 8,
@@ -26,12 +29,13 @@ const http = axios.create({
 });
 
 const VIDEO_EXT_RE = /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)(\?|#|$)/i;
+const ARCHIVE_EXT_RE = /\.(rar|zip|7z|tar|gz|iso|exe|apk)(\?|#|$)/i;
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|avif|bmp|ico|svg)(\?|#|$)/i;
 const IMAGE_PROXY_RE =
   /blogger_img_proxy|googleusercontent\.com\/.*(?:=w\d+|=h\d+|=s\d+|-p-k-no-nu)|\/_?img\b|\/thumb(?:nail)?s?\b|[?&](?:w|h|sz|crop)=/i;
 
 const BLOCKED_URL_RE =
-  /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me)(?:\/|$|\?)|^(?:tg|whatsapp|intent|mailto|javascript):/i;
+  /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me|filesgram\.xyz)(?:\/|$|\?)|^(?:tg|whatsapp|intent|mailto|javascript):/i;
 const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|banner[-_]?ad|\.svg(\?|$))/i;
 const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
 
@@ -81,6 +85,16 @@ function isImageOrProxyUrl(u) {
     return true;
   }
   return false;
+}
+
+function isBareHubUrl(u) {
+  try {
+    const parsed = new URL(u);
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return !path && !parsed.search;
+  } catch (_) {
+    return true;
+  }
 }
 
 function safeDecode(str) {
@@ -145,8 +159,18 @@ function isSvelteKitLoadingShell(html) {
 }
 
 function extractJsonLdMetadata(html, pageUrl) {
-  const out = { title: '', poster: '', urls: [] };
+  const out = { title: '', poster: '', description: '', urls: [] };
   const raw = String(html || '');
+
+  const metaTitle =
+    (raw.match(/<meta[^>]+(?:property=["']og:title["']|name=["']twitter:title["'])[^>]+content=["']([^"']+)["']/i) || [])[1] || '';
+  const metaDesc =
+    (raw.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
+  if (metaDesc) out.description = metaDesc.replace(/\s+/g, ' ').trim();
+  if (metaTitle && !/^(?:home|loading\.{0,3}|title)$/i.test(metaTitle.trim())) {
+    out.title = cleanTitle(metaTitle, pageUrl);
+  }
+
   const matches = raw.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) || [];
   for (const block of matches) {
     const body = block.replace(/^<script[^>]*>|<\/script>$/gi, '').trim();
@@ -213,7 +237,17 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
   let lastReason = 'request-failed';
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const res = await http.get(url);
+      let res;
+      try {
+        res = await http.get(url);
+      } catch (err) {
+        const msg = String(err?.message || '');
+        if (/unable to get local issuer certificate|self-signed certificate|certificate has expired/i.test(msg)) {
+          res = await http.get(url, { httpsAgent: insecureHttpsAgent });
+        } else {
+          throw err;
+        }
+      }
       const rawHtml = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
       const finalUrl = res.request?.res?.responseUrl || url;
       const isCfError =
@@ -345,14 +379,14 @@ function parseReleaseMeta(raw) {
   const hdrTag = /DOLBY\s*VISION|\bDV\b/i.test(text) ? 'DV'
     : /HDR10\+?/i.test(text) ? 'HDR10'
     : /4K\s*SDR|\bSDR\b/i.test(text) ? 'SDR' : '';
-  const codecTag = /HEVC|x265/i.test(text) ? 'HEVC'
+  const codecTag = /HEVC|x265|H\.?265/i.test(text) ? 'HEVC'
     : /AV1/i.test(text) ? 'AV1'
-    : /AVC|x264/i.test(text) ? 'AVC' : '';
+    : /AVC|x264|H\.?264/i.test(text) ? 'AVC' : '';
   const cbfcMatch = text.match(/\bCBFC\s*(?:[-–—:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
   const audioParts = [];
   if (/TrueHD\s*5\.1/i.test(text)) audioParts.push('TrueHD 5.1');
-  else if (/DD\+\s*5\.1|DD\+5\.1/i.test(text)) audioParts.push('DD+ 5.1');
+  else if (/DD\+\s*5\.1|DD\+5\.1|DDP\s*5\.1/i.test(text)) audioParts.push('DD+ 5.1');
   else if (/DD\s*5\.1|DD5\.1/i.test(text)) audioParts.push('DD 5.1');
   if (/ATMOS/i.test(text)) audioParts.push('ATMOS');
   if (/AAC\s*2\.0|\bAAC\b/i.test(text)) audioParts.push('AAC');
@@ -990,7 +1024,7 @@ function collectMediaUrlsFromText(text, baseUrl) {
   for (let raw of matches) {
     raw = raw.replace(/[,;]+$/, '').replace(/\\u002f/gi, '/');
     const abs = absoluteUrl(baseUrl, raw);
-    if (!abs || isImageOrProxyUrl(abs)) continue;
+    if (!abs || isImageOrProxyUrl(abs) || ARCHIVE_EXT_RE.test(abs)) continue;
     if (
       VIDEO_EXT_RE.test(abs) ||
       /workers\.dev|pixeldrain\.(dev|com)\/api\/file|pixeldrain\.(dev|com)\/u\/|gdlink\.(?:dev|io|pro|xyz)\/file\/|appdrive\.(?:info|pro|org|pw)\/file\//i.test(abs)
@@ -1002,7 +1036,7 @@ function collectMediaUrlsFromText(text, baseUrl) {
   for (const b64 of b64Matches.slice(0, 40)) {
     try {
       const dec = Buffer.from(b64, 'base64').toString('utf8');
-      if (/^https?:\/\//i.test(dec) && !isBlockedUrl(dec) && !isImageOrProxyUrl(dec)) {
+      if (/^https?:\/\//i.test(dec) && !isBlockedUrl(dec) && !isImageOrProxyUrl(dec) && !ARCHIVE_EXT_RE.test(dec)) {
         out.add(dec.trim());
       }
     } catch (_) {}
@@ -1010,39 +1044,68 @@ function collectMediaUrlsFromText(text, baseUrl) {
   return [...out];
 }
 
+function enrichMetaFromUrl(url, meta = {}) {
+  const decoded = safeDecode(url);
+  const parsed = parseReleaseMeta(`${meta.releaseTitle || ''} ${decoded}`);
+  const baseMeta = meta.releaseMeta || {};
+  return {
+    quality: (!meta.quality || meta.quality === 'AUTO') ? parsed.quality : meta.quality,
+    size: meta.size || parsed.size,
+    sizeBytes: meta.sizeBytes || parsed.sizeBytes,
+    releaseTitle: meta.releaseTitle || '',
+    mirrorLabel: meta.mirrorLabel || parseHost(url),
+    releaseMeta: {
+      quality: parsed.quality !== 'AUTO' ? parsed.quality : (baseMeta.quality || 'AUTO'),
+      sourceTag: parsed.sourceTag || baseMeta.sourceTag || '',
+      hdrTag: parsed.hdrTag || baseMeta.hdrTag || '',
+      codecTag: parsed.codecTag || baseMeta.codecTag || '',
+      cbfc: parsed.cbfc || baseMeta.cbfc || '',
+      audioTag: parsed.audioTag || baseMeta.audioTag || '',
+      langs: parsed.langs || baseMeta.langs || '',
+      multiLang: parsed.multiLang || Boolean(baseMeta.multiLang),
+      hasEsub: parsed.hasEsub || Boolean(baseMeta.hasEsub),
+      untouched: parsed.untouched || Boolean(baseMeta.untouched),
+      size: parsed.size || baseMeta.size || '',
+      sizeBytes: parsed.sizeBytes || baseMeta.sizeBytes || 0,
+    },
+  };
+}
+
 function addDirect(found, url, meta = {}) {
-  if (isBlockedUrl(url) || isImageOrProxyUrl(url)) return;
+  if (isBlockedUrl(url) || isImageOrProxyUrl(url) || ARCHIVE_EXT_RE.test(url)) return;
   if (/pixeldrain\.(dev|com)\/u\/([a-zA-Z0-9]+)/i.test(url)) {
     const id = url.match(/pixeldrain\.(dev|com)\/u\/([a-zA-Z0-9]+)/i)[2];
     url = `https://pixeldrain.dev/api/file/${id}?download`;
   }
-  const key = `direct|${meta.releaseTitle || ''}|${meta.mirrorLabel || ''}|${url}`;
+  const m = enrichMetaFromUrl(url, meta);
+  const key = `direct|${m.releaseTitle}|${m.mirrorLabel}|${url}`;
   if (found.has(key)) return;
   found.set(key, {
     url,
     host: meta.host || parseHost(url),
-    mirrorLabel: meta.mirrorLabel || '',
-    quality: meta.quality || parseQuality(`${meta.releaseTitle || ''} ${url}`),
-    size: meta.size || '',
-    sizeBytes: meta.sizeBytes || 0,
-    releaseTitle: meta.releaseTitle || '',
-    ...meta.releaseMeta,
+    mirrorLabel: m.mirrorLabel,
+    quality: m.quality,
+    size: m.size,
+    sizeBytes: m.sizeBytes,
+    releaseTitle: m.releaseTitle,
+    ...m.releaseMeta,
   });
 }
 
 function addExternal(found, externalUrl, meta = {}) {
-  if (isBlockedUrl(externalUrl) || isImageOrProxyUrl(externalUrl)) return;
-  const key = `ext|${meta.releaseTitle || ''}|${meta.mirrorLabel || ''}|${externalUrl}`;
+  if (isBlockedUrl(externalUrl) || isImageOrProxyUrl(externalUrl) || ARCHIVE_EXT_RE.test(externalUrl) || isBareHubUrl(externalUrl)) return;
+  const m = enrichMetaFromUrl(externalUrl, meta);
+  const key = `ext|${m.releaseTitle}|${m.mirrorLabel}|${externalUrl}`;
   if (found.has(key)) return;
   found.set(key, {
     externalUrl,
     host: meta.host || parseHost(externalUrl),
-    mirrorLabel: meta.mirrorLabel || '',
-    quality: meta.quality || parseQuality(`${meta.releaseTitle || ''} ${externalUrl}`),
-    size: meta.size || '',
-    sizeBytes: meta.sizeBytes || 0,
-    releaseTitle: meta.releaseTitle || '',
-    ...meta.releaseMeta,
+    mirrorLabel: m.mirrorLabel,
+    quality: m.quality,
+    size: m.size,
+    sizeBytes: m.sizeBytes,
+    releaseTitle: m.releaseTitle,
+    ...m.releaseMeta,
   });
 }
 
@@ -1075,7 +1138,7 @@ async function probeMediaOrRedirect(url, referer) {
     const ct = String(res.headers?.['content-type'] || '').toLowerCase();
     if (loc) {
       const abs = absoluteUrl(url, loc);
-      if (abs && !isImageOrProxyUrl(abs)) {
+      if (abs && !isImageOrProxyUrl(abs) && !ARCHIVE_EXT_RE.test(abs)) {
         if (VIDEO_EXT_RE.test(abs) || /workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(abs)) return { directUrl: abs };
         return { followUrl: abs };
       }
@@ -1166,7 +1229,7 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
 }
 
 async function resolveDownload(url, found, responseHosts, meta = {}) {
-  if (isBlockedUrl(url) || isImageOrProxyUrl(url)) return;
+  if (isBlockedUrl(url) || isImageOrProxyUrl(url) || ARCHIVE_EXT_RE.test(url)) return;
   try { responseHosts.add(new URL(url).hostname); } catch (_) {}
   const beforeDirect = [...found.values()].filter((x) => x.url).length;
 
@@ -1279,7 +1342,7 @@ async function extractStreams(pageUrl, site) {
         cleanLabel.length >= 16 && /\b(?:480p|720p|1080p|2160p|4k|bluray|web-?dl|webrip|hdrip|hevc|x264|x265|gb|mb)\b/i.test(cleanLabel)
           ? cleanLabel
           : pageTitle;
-      const releaseMeta = parseReleaseMeta(`${releaseLine} ${cleanLabel} ${String(parentText || '').slice(0, 240)}`);
+      const releaseMeta = parseReleaseMeta(`${releaseLine} ${cleanLabel} ${ld.description || ''} ${String(parentText || '').slice(0, 240)}`);
       return {
         mirrorLabel: (cleanLabel || parseHost(abs)).slice(0, 80),
         quality: releaseMeta.quality,
@@ -1316,7 +1379,6 @@ async function extractStreams(pageUrl, site) {
       }
     }
 
-    // Queue hoster/locker URLs present anywhere in raw/hydrated HTML (including SvelteKit shells)
     const rawHostMatches = String(html || '').match(/https?:\/\/[^\s"'<>\\)]+/gi) || [];
     for (let raw of rawHostMatches) {
       raw = raw.replace(/[,;]+$/, '').replace(/\\u002f/gi, '/');
