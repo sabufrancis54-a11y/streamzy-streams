@@ -112,7 +112,7 @@ function buildManifest(baseUrl) {
     id: 'org.stremio.streamzy',
     version: '4.6.0',
     name: 'Streamzy Streams',
-    description: 'All extracted download links as HTTP streams across MalluMV, DVDPlay, MovieNation, PikaHD, and KatMovieHD.',
+    description: 'All extracted download links as HTTP streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'],
@@ -341,7 +341,7 @@ function recordSiteSuccess(siteId) {
   _siteCircuit.delete(siteId);
 }
 
-function curateStreams(streams, { maxExternalPerSite = 50, maxTotal = 250 } = {}) {
+function curateStreams(streams, { maxExternalPerSite = 60, maxTotal = 300 } = {}) {
   const deduped = [];
   const seen = new Set();
   for (const s of streams || []) {
@@ -510,12 +510,26 @@ function buildStreamObjects(s, baseUrl) {
 
   const proxyUrl = `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`;
   if (s.url) {
+    let host = '';
+    try { host = new URL(s.url).hostname; } catch (_) {}
+    const noRefererHosts = /pixeldrain\.(com|dev)|googleusercontent\.com|drive\.google\.com|workers\.dev/i;
+    const needsReferer = !noRefererHosts.test(host);
+
     return [
       {
         name: `${sourceName} • ${q}`,
         title: `${header}\n${detailLine}\nDirect HTTP`,
         url: s.url,
-        behaviorHints: { notWebReady: true, bingeGroup },
+        behaviorHints: {
+          notWebReady: true,
+          bingeGroup,
+          proxyHeaders: {
+            request: {
+              'User-Agent': USER_AGENT,
+              ...(needsReferer && host ? { Referer: `https://${host}/` } : {}),
+            },
+          },
+        },
       },
       {
         name: `${sourceName} PROXY • ${q}`,

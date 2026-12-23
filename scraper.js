@@ -116,7 +116,7 @@ function cleanTitle(rawTitle, pageUrl = '') {
   const decoded = safeDecode(rawTitle);
   const cleaned = decoded
     .replace(/\s+/g, ' ')
-    .replace(/^(?:[»«›‹•\-–—:|]+\s*|(?:download|watch\s+online|stream)\s*[-–—:|]?\s*)/i, '')
+    .replace(/^(?:download|watch\s+online|stream)\s*[-–—:|]?\s*/i, '')
     .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
     .trim();
   if (!cleaned || cleaned.length < 2 || JUNK_TITLE_RE.test(cleaned)) {
@@ -260,8 +260,9 @@ function parseReleaseMeta(raw) {
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
 
   const audioParts = [];
-  if (/DD\+\s*5\.1|DD\+5\.1/i.test(text)) audioParts.push('DD+ 5.1');
-  if (/DD\s*5\.1|TrueHD\s*5\.1/i.test(text)) audioParts.push('DD 5.1');
+  if (/TrueHD\s*5\.1/i.test(text)) audioParts.push('TrueHD 5.1');
+  else if (/DD\+\s*5\.1|DD\+5\.1/i.test(text)) audioParts.push('DD+ 5.1');
+  else if (/DD\s*5\.1|DD5\.1/i.test(text)) audioParts.push('DD 5.1');
   if (/ATMOS/i.test(text)) audioParts.push('ATMOS');
   if (/AAC\s*2\.0|\bAAC\b/i.test(text)) audioParts.push('AAC');
   const audioTag = audioParts.join(' + ');
@@ -306,9 +307,8 @@ function tokenMatchStats(title, pageUrl, query) {
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
   const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
   if (total === 0) return true;
-  if (strict) return hits === total;
+  if (strict || total === 2) return hits === total;
   if (total === 1) return hits >= 1;
-  if (total === 2) return hits === 2;
   return ratio >= 0.5 && hits >= 1;
 }
 
@@ -582,6 +582,46 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
   }
 }
 
+async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
+  if (site.id !== 'katmoviehd') return;
+  const tokens = coreTokens(query);
+  if (!tokens.length) return;
+  const year = (String(query).match(/\b(19|20)\d{2}\b/) || [])[0] || '';
+  const baseSlug = tokens.join('-');
+  const suffixes = [
+    '',
+    '-hindi',
+    '-malayalam',
+    '-tamil',
+    '-english',
+    year ? `-${year}` : '',
+    year ? `-${year}-hindi` : '',
+    year ? `-${year}-hindi-english-web-dl` : '',
+  ].filter(Boolean);
+
+  for (const baseUrl of bases.slice(0, 2)) {
+    for (const sfx of suffixes) {
+      const target = absoluteUrl(baseUrl, `/${baseSlug}${sfx}`);
+      if (!target || seenUrls.has(target)) continue;
+      try {
+        const { html, finalUrl, reason } = await withTimeout(
+          fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
+          4500,
+          'slug-probe-timeout'
+        );
+        if (!html || /404|not found/i.test(reason)) continue;
+        const $ = cheerio.load(html);
+        const title = cleanTitle($('h1, .entry-title, .post-title, title').first().text(), finalUrl);
+        if (!matchesQuery(title, finalUrl, query, { strict: false })) continue;
+        seenUrls.add(finalUrl);
+        items.push({ title, pageUrl: finalUrl, poster: '' });
+        probes.push({ target: finalUrl, matched: 1, fallback: 'direct-slug' });
+        return;
+      } catch (_) {}
+    }
+  }
+}
+
 async function searchSiteWithMeta(site, query = '', _depth = 0) {
   const resolvedBase = await withTimeout(resolver.resolve(site), 7000, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
@@ -766,6 +806,10 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     }
   }
 
+  if (query && items.length === 0 && _depth === 0) {
+    await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
+  }
+
   if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml) {
     const recent = await withTimeout(searchSite(site, '', 1), 6000, 'recent-timeout').catch(() => []);
     for (const it of recent) {
@@ -806,13 +850,13 @@ function addDirect(found, url, meta = {}) {
     const id = url.match(/pixeldrain\.(dev|com)\/u\/([a-zA-Z0-9]+)/i)[2];
     url = `https://pixeldrain.dev/api/file/${id}?download`;
   }
-  const key = `direct|${url}`;
+  const key = `direct|${meta.releaseTitle || ''}|${meta.mirrorLabel || ''}|${url}`;
   if (found.has(key)) return;
   found.set(key, {
     url,
     host: meta.host || parseHost(url),
     mirrorLabel: meta.mirrorLabel || '',
-    quality: meta.quality || parseQuality(url),
+    quality: meta.quality || parseQuality(`${meta.releaseTitle || ''} ${url}`),
     size: meta.size || '',
     sizeBytes: meta.sizeBytes || 0,
     releaseTitle: meta.releaseTitle || '',
@@ -822,13 +866,13 @@ function addDirect(found, url, meta = {}) {
 
 function addExternal(found, externalUrl, meta = {}) {
   if (isBlockedUrl(externalUrl) || isImageOrProxyUrl(externalUrl)) return;
-  const key = `ext|${externalUrl}`;
+  const key = `ext|${meta.releaseTitle || ''}|${meta.mirrorLabel || ''}|${externalUrl}`;
   if (found.has(key)) return;
   found.set(key, {
     externalUrl,
     host: meta.host || parseHost(externalUrl),
     mirrorLabel: meta.mirrorLabel || '',
-    quality: meta.quality || parseQuality(externalUrl),
+    quality: meta.quality || parseQuality(`${meta.releaseTitle || ''} ${externalUrl}`),
     size: meta.size || '',
     sizeBytes: meta.sizeBytes || 0,
     releaseTitle: meta.releaseTitle || '',
@@ -1102,22 +1146,29 @@ async function extractStreams(pageUrl, site) {
     const secondaryPages = [];
     const candidates = [];
 
+    const buildMeta = (abs, label, parentText) => {
+      const cleanLabel = (label || '').replace(/\s+/g, ' ').trim();
+      const releaseLine =
+        cleanLabel.length >= 16 && /\b(?:480p|720p|1080p|2160p|4k|bluray|web-?dl|webrip|hdrip|hevc|x264|x265|gb|mb)\b/i.test(cleanLabel)
+          ? cleanLabel
+          : pageTitle;
+      const releaseMeta = parseReleaseMeta(`${releaseLine} ${cleanLabel} ${String(parentText || '').slice(0, 240)}`);
+      return {
+        mirrorLabel: (cleanLabel || parseHost(abs)).slice(0, 80),
+        quality: releaseMeta.quality,
+        size: releaseMeta.size,
+        sizeBytes: releaseMeta.sizeBytes,
+        releaseTitle: releaseLine,
+        releaseMeta,
+      };
+    };
+
     $('a[href*="/internal/"]').each((_, el) => {
       const abs = absoluteUrl(finalUrl, $(el).attr('href') || '');
       if (!abs || isImageOrProxyUrl(abs)) return;
-      const label = ($(el).text() || $(el).attr('title') || '').replace(/\s+/g, ' ').trim();
-      const releaseMeta = parseReleaseMeta(`${pageTitle} ${label}`);
-      secondaryPages.push({
-        href: abs,
-        meta: {
-          mirrorLabel: (label || parseHost(abs)).slice(0, 60),
-          quality: releaseMeta.quality,
-          size: releaseMeta.size,
-          sizeBytes: releaseMeta.sizeBytes,
-          releaseTitle: label && label.length > 8 ? label : pageTitle,
-          releaseMeta,
-        },
-      });
+      const label = $(el).text() || $(el).attr('title') || '';
+      const parentText = $(el).closest('p, div, tr, li, section, article').text();
+      secondaryPages.push({ href: abs, meta: buildMeta(abs, label, parentText) });
     });
 
     $('a[href], button[data-href], button[data-url], iframe[src], source[src], video[src]').each((_, el) => {
@@ -1127,16 +1178,8 @@ async function extractStreams(pageUrl, site) {
       if (!abs || isImageOrProxyUrl(abs)) return;
 
       const parentText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();
-      const label = ($el.attr('title') || $el.text() || '').replace(/\s+/g, ' ').trim();
-      const releaseMeta = parseReleaseMeta(`${pageTitle} ${label} ${parentText.slice(0, 240)}`);
-      const meta = {
-        mirrorLabel: (label || parseHost(abs)).slice(0, 60),
-        quality: releaseMeta.quality,
-        size: releaseMeta.size,
-        sizeBytes: releaseMeta.sizeBytes,
-        releaseTitle: label && label.length > 8 ? label : pageTitle,
-        releaseMeta,
-      };
+      const label = $el.attr('title') || $el.text() || '';
+      const meta = buildMeta(abs, label, parentText);
 
       if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) candidates.push({ href: abs, meta });
       else if (/\/(download|links?|get-?link|mirror|file|watch|internal)\b/i.test(abs)) secondaryPages.push({ href: abs, meta });
@@ -1159,21 +1202,18 @@ async function extractStreams(pageUrl, site) {
     });
 
     for (const u of collectMediaUrlsFromText(html, finalUrl)) {
-      const releaseMeta = parseReleaseMeta(pageTitle);
-      candidates.push({
-        href: u,
-        meta: { mirrorLabel: parseHost(u), quality: releaseMeta.quality, size: releaseMeta.size, sizeBytes: releaseMeta.sizeBytes, releaseTitle: pageTitle, releaseMeta },
-      });
+      candidates.push({ href: u, meta: buildMeta(u, '', pageTitle) });
     }
 
     const seenHref = new Set();
     const uniqueCandidates = candidates.filter((c) => {
-      if (seenHref.has(c.href)) return false;
-      seenHref.add(c.href);
+      const k = `${c.meta?.releaseTitle || ''}|${c.href}`;
+      if (seenHref.has(k)) return false;
+      seenHref.add(k);
       return true;
     });
 
-    await runPool(uniqueCandidates.slice(0, 40), 6, async (cand) => {
+    await runPool(uniqueCandidates.slice(0, 45), 6, async (cand) => {
       await resolveDownload(cand.href, found, responseHosts, cand.meta);
     });
   } catch (err) {
