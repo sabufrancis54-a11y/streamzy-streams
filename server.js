@@ -634,6 +634,14 @@ function buildStreamObjects(s, baseUrl) {
 
     const noRefererHosts = /pixeldrain\.(com|dev)|googleusercontent\.com|drive\.google\.com|workers\.dev/i;
     const needsReferer = !noRefererHosts.test(host);
+    const filename = (() => {
+      try {
+        const seg = decodeURIComponent(new URL(s.url).pathname.split('/').pop() || '');
+        return /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)$/i.test(seg) ? seg : undefined;
+      } catch (_) {
+        return undefined;
+      }
+    })();
 
     const streams = [
       {
@@ -643,6 +651,7 @@ function buildStreamObjects(s, baseUrl) {
         behaviorHints: {
           notWebReady: true,
           bingeGroup,
+          ...(filename ? { filename } : {}),
           proxyHeaders: {
             request: {
               'User-Agent': USER_AGENT,
@@ -680,15 +689,67 @@ function buildStreamObjects(s, baseUrl) {
     ];
   }
 
-  return [
+  const resolveUrl = `${baseUrl}/resolve?u=${encodeURIComponent(rawUrl)}`;
+  const out = [
     {
       name: `${sourceName} EXT • ${q}`,
       title: `${header}\n${detailLine}\nExternal download`,
       externalUrl: rawUrl,
-      behaviorHints: { bingeGroup },
+      behaviorHints: { notWebReady: true, bingeGroup },
     },
   ];
+  if (!isHtmlLandingPage(rawUrl)) {
+    out.push({
+      name: `${sourceName} RESOLVE • ${q}`,
+      title: `${header}\n${detailLine}\nHTTP unwrap on click`,
+      url: resolveUrl,
+      behaviorHints: { notWebReady: true, bingeGroup },
+    });
+  }
+  return out;
 }
+
+app.get('/resolve', async (req, res) => {
+  const target = req.query.u;
+  if (!target || typeof target !== 'string' || isBlockedUrl(target)) {
+    return res.status(400).send('Invalid url');
+  }
+  let u;
+  try { u = new URL(target); } catch (_) { return res.status(400).send('Invalid url'); }
+  if (isPrivateOrLocalHost(u.hostname)) return res.status(403).send('Private host blocked');
+
+  try {
+    const responseHosts = new Set();
+    const found = new Map();
+    const pseudoSite = sites[0] || { id: 'streamzy', name: 'Streamzy' };
+    const { html, finalUrl } = await fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false });
+    if (finalUrl && !isBlockedUrl(finalUrl) && /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)(\?|#|$)/i.test(finalUrl)) {
+      return res.redirect(302, finalUrl);
+    }
+    const $ = cheerio.load(String(html || ''));
+    const candidates = [];
+    $('a[href], iframe[src], source[src], video[src]').each((_, el) => {
+      const href = $(el).attr('href') || $(el).attr('src') || '';
+      if (!href) return;
+      try {
+        const abs = new URL(href, finalUrl || target).toString();
+        if (!isBlockedUrl(abs)) candidates.push(abs);
+      } catch (_) {}
+    });
+    for (const cand of candidates) {
+      if (/\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)(\?|#|$)/i.test(cand) || /workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(cand)) {
+        return res.redirect(302, cand);
+      }
+    }
+    const extracted = await extractStreams(finalUrl || target, pseudoSite);
+    recordHosts(responseHosts);
+    const direct = (extracted?.streams || []).find((st) => st.url && isPlayableMediaUrl(st.url));
+    if (direct?.url) return res.redirect(302, direct.url);
+    return res.redirect(302, finalUrl || target);
+  } catch (_) {
+    return res.redirect(302, target);
+  }
+});
 
 app.get('/stream/:type/:id.json', async (req, res) => {
   try {
