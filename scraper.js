@@ -14,6 +14,20 @@ const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 48;
 const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
 const MAX_SEARCH_RENDERER_CALLS = Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 2;
 const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
+const RENDERER_MAX_SHELL_BYTES = Number(process.env.RENDERER_MAX_SHELL_BYTES) || 40000;
+const AD_SOFT_SHELL_RE = /CleverCoreLoader|scripts\.cleverwebserver\.com|window\.cleverweb|adsbygoogle|prebid/i;
+
+function isAdOrSoftShell(html, { renderJs = false } = {}) {
+  const raw = String(html || '');
+  if (!raw) return false;
+  if (isSvelteKitLoadingShell(raw)) return true;
+  if (AD_SOFT_SHELL_RE.test(raw) && raw.length < RENDERER_MAX_SHELL_BYTES * 2) return true;
+  if (renderJs && raw.length < RENDERER_MAX_SHELL_BYTES) {
+    const hasMediaOrNav = /<(?:a\b[^>]*href=|iframe\b[^>]*src=|video\b[^>]*src=|source\b[^>]*src=)/i.test(raw);
+    if (!hasMediaOrNav) return true;
+  }
+  return false;
+}
 
 const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
 
@@ -208,7 +222,6 @@ function extractJsonLdMetadata(html, pageUrl) {
   return out;
 }
 
-// Lightweight packer unpacker for JS-gated players/link revealers
 function unpackPackerJs(html) {
   const chunks = [String(html || '')];
   const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)/g;
@@ -255,6 +268,10 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
       if (!isBlockedUrl(finalUrl) && rawHtml.length > 20 && !isCfError) {
         if (rejectSoftShell && isSvelteKitLoadingShell(rawHtml)) {
           lastReason = 'sveltekit-soft-shell';
+          break;
+        }
+        if (renderJs && allowRenderer && isAdOrSoftShell(rawHtml, { renderJs })) {
+          lastReason = 'ad-or-soft-shell';
           break;
         }
         return { html: unpackPackerJs(rawHtml), finalUrl, reason: 'ok', rendererUsed: false };
@@ -427,8 +444,25 @@ function tokenMatchStats(title, pageUrl, query) {
 }
 
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
+  const rawTokens = String(query || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(' ')
+    .filter(Boolean);
+  const qTokens = coreTokens(query);
+  if (!qTokens.length) return true;
+
+  const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase();
+  const words = new Set(hay.replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean));
+  const compactHay = hay.replace(/[^a-z0-9]+/g, '');
+
+  const sequelMarkers = rawTokens.filter((t) => /^(?:z|gt|super|kai|ii|iii|iv|2|3|4)$/.test(t));
+  for (const m of sequelMarkers) {
+    const hasAlias = m === 'z' && (compactHay.includes('dbz') || words.has('dbz'));
+    if (!words.has(m) && !hasAlias) return false;
+  }
+
   const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
-  if (total === 0) return true;
   if (strict || total === 2) return hits === total;
   if (total === 1) return hits >= 1;
   return ratio >= 0.45 && hits >= 1;
@@ -735,7 +769,7 @@ async function searchSitemapIndex(siteId, baseUrl, query, seenUrls, items, probe
 async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
   const isKmhd = /katmoviehd/i.test(String(baseUrl || ''));
   const sources = isKmhd
-    ? ['https://katmoviehd.top/post-sitemap.xml', '/feed']
+    ? ['/post-sitemap.xml', '/sitemap_index.xml', 'https://katmoviehd.top/post-sitemap.xml', '/feed']
     : ['/post-sitemap.xml', '/sitemap_index.xml', '/feed'];
   await searchSitemapIndex('katmoviehd', baseUrl, query, seenUrls, items, probes, {
     sources,
@@ -747,10 +781,19 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
 
 async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
   await searchSitemapIndex('pikahd', baseUrl, query, seenUrls, items, probes, {
-    sources: ['https://pikahd.co/post-sitemap.xml'],
+    sources: ['/post-sitemap.xml', '/sitemap_index.xml', 'https://pikahd.co/post-sitemap.xml', '/feed'],
     timeoutMs: 14000,
     label: 'pikahd-fallback-timeout',
-    maxChildren: 1,
+    maxChildren: 2,
+  });
+}
+
+async function searchGenericSitemapFallback(siteId, baseUrl, query, seenUrls, items, probes) {
+  await searchSitemapIndex(siteId, baseUrl, query, seenUrls, items, probes, {
+    sources: ['/post-sitemap.xml', '/sitemap_index.xml', '/sitemap.xml', '/feed'],
+    timeoutMs: 7000,
+    label: `${siteId}-sitemap-fallback`,
+    maxChildren: 2,
   });
 }
 
@@ -766,6 +809,8 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
     '-malayalam',
     '-tamil',
     '-english',
+    '-anime',
+    '-season-1',
     ...yearCandidates.flatMap((y) => [
       `-${y}`,
       `-${y}-hindi`,
@@ -776,7 +821,7 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
     ]),
   ];
 
-  for (const baseUrl of bases.slice(0, 1)) {
+  for (const baseUrl of bases.slice(0, 2)) {
     for (const sfx of suffixes) {
       const target = absoluteUrl(baseUrl, `/${baseSlug}${sfx}`);
       if (!target || seenUrls.has(target)) continue;
@@ -984,6 +1029,9 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
   if (query && items.length === 0 && _depth === 0) {
     await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
+    if (items.length === 0 && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
+      await searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, query, seenUrls, items, probes);
+    }
   }
 
   if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
@@ -1353,6 +1401,10 @@ async function extractStreams(pageUrl, site) {
       };
     };
 
+    const pageOrigin = (() => {
+      try { return new URL(finalUrl).origin; } catch (_) { return ''; }
+    })();
+
     $('a[href*="/internal/"]').each((_, el) => {
       const abs = absoluteUrl(finalUrl, $(el).attr('href') || '');
       if (!abs || isImageOrProxyUrl(abs)) return;
@@ -1361,9 +1413,35 @@ async function extractStreams(pageUrl, site) {
       secondaryPages.push({ href: abs, meta: buildMeta(abs, label, parentText) });
     });
 
-    $('a[href], button[data-href], button[data-url], iframe[src], source[src], video[src]').each((_, el) => {
+    $('a[href]').each((_, el) => {
       const $el = $(el);
-      const rawHref = $el.attr('href') || $el.attr('data-href') || $el.attr('data-url') || $el.attr('src') || '';
+      const abs = absoluteUrl(finalUrl, $el.attr('href') || '');
+      if (!abs || isImageOrProxyUrl(abs) || ARCHIVE_EXT_RE.test(abs) || abs === finalUrl) return;
+      if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) return;
+
+      const label = ($el.text() || $el.attr('title') || '').replace(/\s+/g, ' ').trim();
+      const blockText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();
+      const isSameOrigin = pageOrigin && abs.startsWith(pageOrigin + '/');
+      const looksLikeReleaseLink =
+        /\b(?:480p|720p|1080p|2160p|4k|download|mirror|links?|get-?link|stream|watch)\b/i.test(`${label} ${blockText}`);
+
+      if (isSameOrigin && looksLikeReleaseLink && !/(category|tag|page\/\d+|search|actor|genre|author|feed|dmca|privacy|contact)/i.test(abs)) {
+        secondaryPages.push({ href: abs, meta: buildMeta(abs, label, blockText) });
+      }
+    });
+
+    $('a[href], button[data-href], button[data-url], [data-link], [onclick], iframe[src], source[src], video[src]').each((_, el) => {
+      const $el = $(el);
+      const onclick = $el.attr('onclick') || '';
+      const onclickUrl = (onclick.match(/https?:\/\/[^\s"'<>)]+/i) || [])[0] || '';
+      const rawHref =
+        $el.attr('href') ||
+        $el.attr('data-href') ||
+        $el.attr('data-url') ||
+        $el.attr('data-link') ||
+        $el.attr('src') ||
+        onclickUrl ||
+        '';
       const abs = absoluteUrl(finalUrl, rawHref);
       if (!abs || isImageOrProxyUrl(abs)) return;
       const parentText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();

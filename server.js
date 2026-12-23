@@ -97,6 +97,7 @@ function getBaseUrl(req) {
 }
 
 function isSiteSkipped(site) {
+  if (site?.id === 'pikahd' && process.env.DISABLE_PIKAHD_SEARCH === '1') return true;
   return Boolean(site?.disabled || site?.skipInSearch);
 }
 
@@ -904,6 +905,7 @@ app.get('/debug/links', async (req, res) => {
       finalUrl,
       reason,
       rendererUsed,
+      shellDetected: /CleverCoreLoader|scripts\.cleverwebserver\.com/i.test(String(html || '')) || (links.length === 0 && iframeSrcs.length === 0),
       scriptCount,
       iframeSrcs: iframeSrcs.slice(0, 20),
       sampleText,
