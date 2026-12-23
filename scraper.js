@@ -14,20 +14,6 @@ const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 48;
 const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
 const MAX_SEARCH_RENDERER_CALLS = Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 2;
 const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
-const RENDERER_MAX_SHELL_BYTES = Number(process.env.RENDERER_MAX_SHELL_BYTES) || 40000;
-const AD_SOFT_SHELL_RE = /CleverCoreLoader|scripts\.cleverwebserver\.com|window\.cleverweb|adsbygoogle|prebid/i;
-
-function isAdOrSoftShell(html, { renderJs = false } = {}) {
-  const raw = String(html || '');
-  if (!raw) return false;
-  if (isSvelteKitLoadingShell(raw)) return true;
-  if (AD_SOFT_SHELL_RE.test(raw) && raw.length < RENDERER_MAX_SHELL_BYTES * 2) return true;
-  if (renderJs && raw.length < RENDERER_MAX_SHELL_BYTES) {
-    const hasMediaOrNav = /<(?:a\b[^>]*href=|iframe\b[^>]*src=|video\b[^>]*src=|source\b[^>]*src=)/i.test(raw);
-    if (!hasMediaOrNav) return true;
-  }
-  return false;
-}
 
 const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
 
@@ -49,7 +35,7 @@ const IMAGE_PROXY_RE =
   /blogger_img_proxy|googleusercontent\.com\/.*(?:=w\d+|=h\d+|=s\d+|-p-k-no-nu)|\/_?img\b|\/thumb(?:nail)?s?\b|[?&](?:w|h|sz|crop)=/i;
 
 const BLOCKED_URL_RE =
-  /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me|filesgram\.xyz)(?:\/|$|\?)|^(?:tg|whatsapp|intent|mailto|javascript):/i;
+  /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me|filesgram\.xyz)(?:\/|$|\?)|^https?:\/\/(?:www\.)?google\.[a-z.]+\/?(?:\?.*)?$|^(?:tg|whatsapp|intent|mailto|javascript):/i;
 const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|banner[-_]?ad|\.svg(\?|$))/i;
 const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
 
@@ -77,9 +63,27 @@ function clearCache() {
   _sitemapCache.clear();
 }
 
+function decodeHtmlEntities(str) {
+  let out = String(str || '');
+  const named = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+    ndash: '–', mdash: '—', hellip: '…', raquo: '»', laquo: '«',
+  };
+  for (let i = 0; i < 3; i += 1) {
+    const next = out
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n) || 32))
+      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16) || 32))
+      .replace(/&([a-z]+);/gi, (m, k) => named[k.toLowerCase()] ?? m);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 function isBlockedUrl(u) {
   if (!u || typeof u !== 'string') return true;
-  return BLOCKED_URL_RE.test(u.trim());
+  const t = u.trim();
+  return BLOCKED_URL_RE.test(t) || /\/sliderr?\//i.test(t);
 }
 
 function isImageOrProxyUrl(u) {
@@ -112,8 +116,8 @@ function isBareHubUrl(u) {
 }
 
 function safeDecode(str) {
-  try { return decodeURIComponent(String(str || '')); }
-  catch (_) { return String(str || ''); }
+  try { return decodeHtmlEntities(decodeURIComponent(String(str || ''))); }
+  catch (_) { return decodeHtmlEntities(String(str || '')); }
 }
 
 function absoluteUrl(base, href) {
@@ -180,7 +184,7 @@ function extractJsonLdMetadata(html, pageUrl) {
     (raw.match(/<meta[^>]+(?:property=["']og:title["']|name=["']twitter:title["'])[^>]+content=["']([^"']+)["']/i) || [])[1] || '';
   const metaDesc =
     (raw.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
-  if (metaDesc) out.description = metaDesc.replace(/\s+/g, ' ').trim();
+  if (metaDesc) out.description = decodeHtmlEntities(metaDesc).replace(/\s+/g, ' ').trim();
   if (metaTitle && !/^(?:home|loading\.{0,3}|title)$/i.test(metaTitle.trim())) {
     out.title = cleanTitle(metaTitle, pageUrl);
   }
@@ -268,10 +272,6 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
       if (!isBlockedUrl(finalUrl) && rawHtml.length > 20 && !isCfError) {
         if (rejectSoftShell && isSvelteKitLoadingShell(rawHtml)) {
           lastReason = 'sveltekit-soft-shell';
-          break;
-        }
-        if (renderJs && allowRenderer && isAdOrSoftShell(rawHtml, { renderJs })) {
-          lastReason = 'ad-or-soft-shell';
           break;
         }
         return { html: unpackPackerJs(rawHtml), finalUrl, reason: 'ok', rendererUsed: false };
@@ -444,25 +444,8 @@ function tokenMatchStats(title, pageUrl, query) {
 }
 
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
-  const rawTokens = String(query || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .split(' ')
-    .filter(Boolean);
-  const qTokens = coreTokens(query);
-  if (!qTokens.length) return true;
-
-  const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase();
-  const words = new Set(hay.replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean));
-  const compactHay = hay.replace(/[^a-z0-9]+/g, '');
-
-  const sequelMarkers = rawTokens.filter((t) => /^(?:z|gt|super|kai|ii|iii|iv|2|3|4)$/.test(t));
-  for (const m of sequelMarkers) {
-    const hasAlias = m === 'z' && (compactHay.includes('dbz') || words.has('dbz'));
-    if (!words.has(m) && !hasAlias) return false;
-  }
-
   const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
+  if (total === 0) return true;
   if (strict || total === 2) return hits === total;
   if (total === 1) return hits >= 1;
   return ratio >= 0.45 && hits >= 1;
@@ -1513,6 +1496,7 @@ module.exports = {
   extractStreams,
   clearCache,
   cleanTitle,
+  decodeHtmlEntities,
   isBlockedUrl,
   isImageOrProxyUrl,
   fetchHtmlWithFallback,
