@@ -718,6 +718,9 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
     '-english',
     year ? `-${year}` : '',
     year ? `-${year}-hindi` : '',
+    year ? `-${year}-tamil` : '',
+    year ? `-${year}-malayalam` : '',
+    year ? `-${year}-english` : '',
     year ? `-${year}-hindi-english-web-dl` : '',
   ].filter(Boolean);
 
