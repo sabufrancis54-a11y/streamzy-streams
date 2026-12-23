@@ -343,6 +343,17 @@ function buildQueryVariants(query) {
   return variants.slice(0, 3);
 }
 
+const NO_RESULTS_MARKER_RE =
+  /(?:no\s+results?(?:\s+found)?|nothing\s+found|sorry,?\s*no\s+(?:posts?|movies?|items?)|search\s+returned\s+0|0\s+results?)/i;
+
+function hasExplicitNoResultsMarker($, html) {
+  const bodyText = ($('body').text() || '').replace(/\s+/g, ' ').trim().slice(0, 8000);
+  if (NO_RESULTS_MARKER_RE.test(bodyText)) return true;
+  const titleText = ($('title').text() || '').replace(/\s+/g, ' ').trim();
+  if (/not\s+found|404/i.test(titleText) && String(html || '').length < 25000) return true;
+  return false;
+}
+
 const _homeSigCache = new Map();
 const HOME_SIG_TTL = 15 * 60 * 1000;
 
@@ -603,7 +614,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (!clean || seenOrigins.has(originKey)) continue;
     seenOrigins.add(originKey);
     bases.push(clean);
-    if (bases.length >= 2) break;
+    if (bases.length >= (site.id === 'movienation' ? 3 : 2)) break;
   }
 
   const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
@@ -694,11 +705,21 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, query, { strict: false }))
           : true;
 
-        const isSoft200Fallback =
+        const explicitNoResults = Boolean(query) && hasExplicitNoResultsMarker($, html);
+        const highOverlap =
           Boolean(query) &&
           rawCards.length >= 6 &&
-          overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6)) &&
-          !anyQueryHit;
+          overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
+
+        const isSoft200Fallback =
+          Boolean(query) &&
+          !anyQueryHit &&
+          (rawCards.length === 0 || (explicitNoResults && highOverlap));
+
+        const sampleTitles =
+          query && rawCards.length > 0 && !anyQueryHit
+            ? rawCards.slice(0, 5).map((c) => c.title)
+            : undefined;
 
         probes.push({
           target,
@@ -708,6 +729,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
           rawCards: rawCards.length,
           overlap,
           anyQueryHit,
+          explicitNoResults,
+          ...(sampleTitles ? { sampleTitles } : {}),
           skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
         });
 
@@ -732,6 +755,19 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
         const before = items.length;
         extractCandidateCards($, target, seenUrls, query, false, items);
+        if (items.length === before && query && rawCards.length > 0 && !explicitNoResults) {
+          const qNorm = String(query).toLowerCase().replace(/[^a-z0-9]+/g, '');
+          const loose = rawCards.filter((c) => {
+            const hay = `${c.title} ${c.pageUrl}`.toLowerCase().replace(/[^a-z0-9]+/g, '');
+            return qNorm.length >= 3 && hay.includes(qNorm);
+          });
+          for (const c of loose.slice(0, 8)) {
+            if (!seenUrls.has(c.pageUrl)) {
+              seenUrls.add(c.pageUrl);
+              items.push(c);
+            }
+          }
+        }
         if (items.length > before && query) break;
       } catch (err) {
         consecutiveEmpty += 1;

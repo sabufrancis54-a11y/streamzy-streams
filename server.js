@@ -718,7 +718,7 @@ async function getAllowedHosts() {
     'vikingfile.com', 'gadgetsweb.xyz',
     'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com',
     'workers.dev', 'r2.dev',
-    'kmhd.net', 'links.kmhd.me',
+    'kmhd.net', 'links.kmhd.me', 'movienation.mom', 'www.movienation.top', 'movienation.top',
   ]);
   for (const site of sites) {
     for (const seed of site.seeds || []) {
@@ -860,6 +860,18 @@ app.get('/debug/stream', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+app.get('/debug/status', async (_req, res) => {
+  const circuits = {};
+  for (const s of sites) {
+    circuits[s.id] = {
+      skipInSearch: isSiteSkipped(s),
+      coolingDown: isSiteCoolingDown(s.id),
+      state: _siteCircuit.get(s.id) || null,
+    };
+  }
+  res.json({ ok: true, version: buildManifest('https://streamzy-streams-4.onrender.com').version, circuits });
 });
 
 app.get('/debug/clearcache', (_req, res) => {

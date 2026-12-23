@@ -38,7 +38,11 @@ module.exports = [
     id: 'movienation',
     name: 'MovieNation',
     skipInSearch: false,
-    seeds: ['https://www.movienation.top', 'https://movienation.top'],
+    seeds: [
+      'https://movienation.mom',
+      'https://www.movienation.top',
+      'https://movienation.top',
+    ],
     searchPaths: [
       '/feeds/posts/summary?alt=json&q={q}&max-results=25',
       '/search?q={q}',
