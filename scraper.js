@@ -1570,9 +1570,7 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
-```[cite: 7]
 
 ### Quick check
-```powershell
 Set-Location C:\Users\USER\stremio-adult-scraper
 node -c scraper.js; node -c server.js
