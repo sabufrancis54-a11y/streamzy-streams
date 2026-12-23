@@ -39,9 +39,9 @@ module.exports = [
     name: 'MovieNation',
     skipInSearch: false,
     seeds: [
-      'https://movienation.mom',
       'https://www.movienation.top',
       'https://movienation.top',
+      // 'https://movienation.mom', // 403 on probes
     ],
     searchPaths: [
       '/feeds/posts/summary?alt=json&q={q}&max-results=25',

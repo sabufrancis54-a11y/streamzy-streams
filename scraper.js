@@ -634,6 +634,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   let hadAnySearchHtml = false;
   let rendererCalls = 0;
   const MAX_SEARCH_RENDERER_CALLS = 1;
+  let feedHadEntries = false;
 
   for (const baseUrl of bases) {
     const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
@@ -660,7 +661,11 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
     for (const target of candidateUrls.slice(0, query ? 2 : 2)) {
       if (stopHost) break;
-      const allowRenderer = rendererCalls < MAX_SEARCH_RENDERER_CALLS;
+      const isJsonFeed = target.includes('alt=json');
+      const allowRenderer =
+        site.id === 'katmoviehd' &&
+        !isJsonFeed &&
+        rendererCalls < MAX_SEARCH_RENDERER_CALLS;
       try {
         const { html, reason, rendererUsed } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: site.id === 'katmoviehd', allowRenderer }),
@@ -678,18 +683,25 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
         hadAnySearchHtml = true;
 
-        if (target.includes('alt=json')) {
+        if (isJsonFeed) {
           const before = items.length;
           const okFeed = extractBloggerFeedEntries(html, target, seenUrls, query, false, items);
+          const feedCount = okFeed ? items.length - before : 0;
+          if (feedCount > 0) feedHadEntries = true;
           probes.push({
             target,
             htmlLen: html.length,
             reason,
             rendererUsed,
-            rawCards: okFeed ? items.length - before : 0,
+            rawCards: feedCount,
             feed: true,
           });
-          if (items.length > before && query) break;
+          if (feedCount > 0 && query) break;
+          continue;
+        }
+
+        if (site.id === 'movienation' && feedHadEntries && items.length === 0) {
+          probes.push({ target, htmlLen: html.length, reason, rendererUsed: false, skipped: 'feed-already-checked' });
           continue;
         }
 
