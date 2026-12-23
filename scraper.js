@@ -190,16 +190,13 @@ function cleanTitle(rawTitle, pageUrl = '') {
 function normalizeAnimeQuery(query) {
   const raw = String(query || '').trim();
   if (!raw) return '';
-  const epTokens = [...raw.matchAll(/\b(?:s\d{1,2}e\d{1,3}|s\d{1,2}|ep\.?\s*\d{1,3}|episode\s*\d{1,3}|batch|mkv)\b/gi)]
-    .map((m) => m[0].replace(/\s+/g, ' ').trim());
   const cleaned = raw
     .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/\b(?:hindi|english|tamil|malayalam|telugu|dubbed|subbed|dual\s*audio|multi\s*audio|web-?dl|bluray|hevc|x265|x264|4k|1080p|720p|480p)\b/gi, ' ')
+    .replace(/\b(?:s\d{1,2}e\d{1,3}|s\d{1,2}|season\s*\d{1,2}|ep\.?\s*\d{1,3}|episode\s*\d{1,3}|batch|mkv|hindi|english|tamil|malayalam|telugu|dubbed|subbed|dual\s*audio|multi\s*audio|web-?dl|bluray|hevc|x265|x264|4k|1080p|720p|480p)\b/gi, ' ')
     .replace(/[^a-z0-9]+/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const base = cleaned || raw;
-  return epTokens.length ? `${base} ${epTokens.join(' ')}`.trim() : base;
+  return cleaned || raw;
 }
 
 function isSvelteKitLoadingShell(html) {
@@ -483,9 +480,10 @@ function tokenMatchStats(title, pageUrl, query) {
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
   const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
   if (total === 0) return true;
-  if (strict || total === 2) return hits === total;
+  if (strict) return hits === total;
   if (total === 1) return hits >= 1;
-  return ratio >= 0.45 && hits >= 1;
+  if (total === 2) return hits >= 1 && ratio >= 0.5;
+  return hits >= 1 && ratio >= 0.34;
 }
 
 function withTimeout(promise, ms, label = 'timeout') {
@@ -511,7 +509,7 @@ function buildQueryVariants(query, siteId = '') {
     const longest = tokens.slice().sort((a, b) => b.length - a.length)[0];
     if (longest && longest.length >= 3 && !variants.includes(longest)) variants.push(longest);
   }
-  return variants.slice(0, 5);
+  return variants.slice(0, 6);
 }
 
 const NO_RESULTS_MARKER_RE =
@@ -877,7 +875,11 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
 }
 
 async function searchSiteWithMeta(site, query = '', _depth = 0) {
-  const resolvedBase = await withTimeout(resolver.resolve(site), 8000, 'resolve-timeout').catch(
+  const searchStartedAt = Date.now();
+  const SEARCH_BUDGET_MS = Number(process.env.SEARCH_BUDGET_MS) || 18000;
+  const searchTimedOut = () => Date.now() - searchStartedAt >= SEARCH_BUDGET_MS;
+
+  const resolvedBase = await withTimeout(resolver.resolve(site), 4500, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
   );
 
@@ -889,7 +891,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (!clean || seenOrigins.has(originKey)) continue;
     seenOrigins.add(originKey);
     bases.push(clean);
-    if (bases.length >= 3) break;
+    if (bases.length >= 2) break;
   }
 
   const effectiveQuery = query && site.id === 'pikahd' ? normalizeAnimeQuery(query) || query : query;
@@ -909,10 +911,14 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   let feedHadEntries = false;
 
   for (const baseUrl of bases) {
-    const homeSigs = effectiveQuery ? await getHomeSignature(baseUrl) : new Set();
+    if (searchTimedOut()) {
+      probes.push({ baseUrl, skipped: 'search-budget-exceeded' });
+      break;
+    }
+    const homeSigs = effectiveQuery ? await withTimeout(getHomeSignature(baseUrl), 3500, 'home-timeout').catch(() => new Set()) : new Set();
     const candidateUrls = [];
     if (effectiveQuery) {
-      const variants = buildQueryVariants(effectiveQuery, site.id);
+      const variants = buildQueryVariants(query || effectiveQuery, site.id);
       for (const v of variants) {
         const qEncoded = encodeURIComponent(v);
         const qPlus = qEncoded.replace(/%20/g, '+');
@@ -931,12 +937,16 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     let consecutiveSoft200 = 0;
 
     for (const target of candidateUrls.slice(0, effectiveQuery ? 6 : 3)) {
+      if (searchTimedOut()) {
+        probes.push({ target, skipped: 'search-budget-exceeded' });
+        break;
+      }
       const isJsonFeed = target.includes('alt=json');
       const allowRenderer = !isJsonFeed && rendererCalls < MAX_SEARCH_RENDERER_CALLS;
       try {
         const { html, reason, rendererUsed } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: true, allowRenderer }),
-          7500,
+          4500,
           'search-timeout'
         );
         if (rendererUsed) rendererCalls += 1;
@@ -1043,19 +1053,24 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (items.length > 0 && effectiveQuery) break;
   }
 
-  if (effectiveQuery && items.length === 0 && _depth === 0) {
-    await probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes);
-    if (items.length === 0 && site.id === 'katmoviehd') {
-      await searchKatMovieHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
-    } else if (items.length === 0 && site.id === 'pikahd') {
-      await searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
-    } else if (items.length === 0) {
-      await searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
+  if (effectiveQuery && items.length === 0 && _depth === 0 && !searchTimedOut()) {
+    if (site.id === 'pikahd') {
+      await withTimeout(searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 6000, 'pikahd-fallback-budget').catch(() => {});
+      if (items.length === 0 && !searchTimedOut()) {
+        await withTimeout(probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes), 4500, 'slug-budget').catch(() => {});
+      }
+    } else if (site.id === 'katmoviehd') {
+      await withTimeout(searchKatMovieHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 5500, 'kmhd-fallback-budget').catch(() => {});
+    } else {
+      await withTimeout(searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 5000, 'sitemap-budget').catch(() => {});
+      if (items.length === 0 && !searchTimedOut()) {
+        await withTimeout(probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes), 4000, 'slug-budget').catch(() => {});
+      }
     }
   }
 
-  if (effectiveQuery && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
-    const recent = await withTimeout(searchSite(site, '', 1), 7000, 'recent-timeout').catch(() => []);
+  if (effectiveQuery && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd' && !searchTimedOut()) {
+    const recent = await withTimeout(searchSite(site, '', 1), 4500, 'recent-timeout').catch(() => []);
     for (const it of recent) {
       if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, effectiveQuery, { strict: false })) {
         seenUrls.add(it.pageUrl);
