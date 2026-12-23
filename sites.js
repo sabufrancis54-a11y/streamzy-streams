@@ -1,4 +1,3 @@
-// sites.js
 'use strict';
 
 const SHARED_EMBED_HOSTS = [
@@ -6,7 +5,7 @@ const SHARED_EMBED_HOSTS = [
   'hubcloud.dad', 'hubcloud.xyz', 'hubcloud.club', 'hubcloud.day', 'hubcloud.fans',
   'gamerxyt.com',
   'pixeldrain.dev', 'pixeldrain.com', 'pixeldrain.net',
-  'gdflix.io', 'gdflix.dev', 'gdflix.dad', 'gdflix.vip',
+  'gdflix.io', 'gdflix.dev', 'gdflix.dad', 'gdflix.vip', 'new12.gdflix.io',
   'gofile.io',
   'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com',
   'workers.dev', 'r2.dev',
@@ -18,67 +17,49 @@ const KATMOVIEHD_EMBED_HOSTS = [
   ...SHARED_EMBED_HOSTS,
   'kmhd.net',
   'links.kmhd.me',
-  'new12.gdflix.io',
 ];
 
 module.exports = [
   {
     id: 'mallumv',
     name: 'MalluMV',
-    seeds: [
-      'https://mallumv.study',
-      'https://mallumv.live',
-      'https://mallumv.xyz',
-      'https://mallumv.cc',
-      'https://mallumv.to',
-      'https://mallumv.fyi',
-    ],
-    searchPaths: ['/search/{q}', '/search.php?q={q}', '/?s={q}'],
+    seeds: ['https://mallumv.study', 'https://mallumv.live', 'https://mallumv.xyz'],
+    searchPaths: ['/?s={q}', '/search.php?q={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
     id: 'dvdplay',
     name: 'DVDPlay',
-    seeds: [
-      'https://dvdplay.love',
-      'https://dvdplay.cc',
-      'https://dvdplay.to',
-      'https://dvdplay.site',
-      'https://dvdplay.xyz',
-    ],
-    searchPaths: ['/search/{q}', '/?s={q}', '/search.php?q={q}'],
+    seeds: ['https://dvdplay.love', 'https://dvdplay.site'],
+    searchPaths: ['/?s={q}', '/search.php?q={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
     id: 'movienation',
     name: 'MovieNation',
     skipInSearch: false,
-    seeds: [
-      'https://moviesnation.mom',
-      'https://movienation.top',
-      'https://movienation.site',
-    ],
+    seeds: ['https://www.movienation.top', 'https://movienation.top'],
     searchPaths: [
-      '/index.php?do=search&subaction=search&story={q}',
-      '/?s={q}',
+      '/feeds/posts/summary?alt=json&q={q}&max-results=25',
       '/search?q={q}',
-      '/?q={q}',
+      '/?s={q}',
     ],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
     id: 'pikahd',
     name: 'PikaHD',
-    types: ['anime', 'series', 'movie'],
-    seeds: ['https://new.pikahd.co', 'https://pikahd.co', 'https://pikahd.life'],
-    searchPaths: ['/?s={q}', '/search/{q}'],
+    types: ['anime'],
+    skipInSearch: true, // SvelteKit SPA shell; no static HTML cards or public API
+    seeds: ['https://new.pikahd.co', 'https://pikahd.co'],
+    searchPaths: ['/?s={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
     id: 'katmoviehd',
     name: 'KatMovieHD',
     seeds: ['https://new3.katmoviehd.top', 'https://katmoviehd.top'],
-    searchPaths: ['/?s={q}', '/search/{q}'],
+    searchPaths: ['/?s={q}'],
     embedHosts: KATMOVIEHD_EMBED_HOSTS,
   },
 ];

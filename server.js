@@ -35,7 +35,7 @@ app.use((req, _res, next) => {
 const PORT = Number(process.env.PORT) || 7000;
 const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
 const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === '1';
-const IN_APP_ONLY = process.env.IN_APP_ONLY !== '0';
+const IN_APP_ONLY = process.env.IN_APP_ONLY === '1';
 
 const SITE_META = {
   mallumv: { name: 'MalluMV', description: 'Malayalam & regional releases from MalluMV — direct HTTPS streams.' },
@@ -91,12 +91,17 @@ function getBaseUrl(req) {
   return `${proto}://${host}`;
 }
 
+function isSiteSkipped(site) {
+  return Boolean(site?.disabled || site?.skipInSearch);
+}
+
 function buildManifest(baseUrl) {
   const localLogo = findLocalLogo();
   const logoUrl = localLogo ? `${baseUrl}/logo.png` : undefined;
 
   const catalogs = [];
   for (const s of sites) {
+    if (isSiteSkipped(s)) continue;
     const siteName = getSiteName(s);
     catalogs.push({
       type: 'movie',
@@ -116,14 +121,14 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.7',
+    version: '4.5.9',
     name: 'Streamzy Streams',
-    description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
+    description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'],
     catalogs,
-    idPrefixes: ['tt', ...sites.map((s) => `${s.id}:`)],
+    idPrefixes: ['tt', ...sites.filter((s) => !isSiteSkipped(s)).map((s) => `${s.id}:`)],
   };
 }
 
@@ -199,10 +204,6 @@ function sanitizePoster(poster, baseUrl, logoUrl) {
 function looksLikeSeries(item) {
   const txt = `${item.title || ''} ${item.pageUrl || ''}`;
   return /\b(season|s\d{1,2}|ep\.?\s*\d+|episode|series|web\s*series|tv\s*show|complete)\b/i.test(txt);
-}
-
-function isSiteSkipped(site) {
-  return Boolean(site?.disabled || site?.skipInSearch);
 }
 
 async function catalogHandler(req, res) {
@@ -445,10 +446,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
           return;
         }
         try {
-          const items = await withTimeout(searchSite(other, query), 14000);
+          const items = await withTimeout(searchSite(other, query), 12000);
           const matches = scoreCandidates(items, query).slice(0, 2);
           for (const match of matches) {
-            const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 25000);
+            const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 24000);
             recordHosts(responseHosts);
             streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
           }
@@ -497,10 +498,6 @@ async function extractFromImdbId(rawId, type) {
 
     const title = meta.name;
     const year = meta.year || String(meta.releaseInfo || '').slice(0, 4);
-    const searchQueries = [title];
-    if (year) searchQueries.push(`${title} ${year}`);
-    if (season) searchQueries.push(`${title} S${String(season).padStart(2, '0')}`);
-
     const activeSites = sites.filter((s) => !isSiteSkipped(s));
     console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', `across ${activeSites.length} sites`);
 
@@ -514,15 +511,23 @@ async function extractFromImdbId(rawId, type) {
         try {
           const candidates = [];
           const seenPages = new Set();
-          for (const q of searchQueries) {
-            const items = await withTimeout(searchSite(site, q), 14000);
+
+          const collectForQuery = async (q) => {
+            const items = await withTimeout(searchSite(site, q), 11000);
             for (const m of scoreCandidates(items, title)) {
               if (!seenPages.has(m.pageUrl)) {
                 seenPages.add(m.pageUrl);
                 candidates.push(m);
               }
             }
-            if (candidates.length >= 3) break;
+          };
+
+          await collectForQuery(title);
+          if (!candidates.length && year) {
+            await collectForQuery(`${title} ${year}`);
+          }
+          if (!candidates.length && season) {
+            await collectForQuery(`${title} S${String(season).padStart(2, '0')}`);
           }
 
           if (!candidates.length) {
@@ -530,12 +535,13 @@ async function extractFromImdbId(rawId, type) {
             return;
           }
 
+          const siteStreams = [];
           await Promise.allSettled(
             candidates.slice(0, 2).map(async (match) => {
-              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 32000);
+              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
               for (const s of streams) {
-                out.push({
+                siteStreams.push({
                   ...s,
                   sourceSite: getSiteName(site),
                   releaseTitle: season && episode
@@ -545,6 +551,15 @@ async function extractFromImdbId(rawId, type) {
               }
             })
           );
+
+          const hasDirect = siteStreams.some((s) => s.url && isPlayableMediaUrl(s.url));
+          for (const s of siteStreams) {
+            if (!hasDirect && !s.url && s.externalUrl) {
+              out.push({ ...s, _allowExternalFallback: true });
+            } else {
+              out.push(s);
+            }
+          }
           recordSiteSuccess(site.id);
         } catch (err) {
           console.error('[imdb]', site.id, err.message);
@@ -567,6 +582,14 @@ function isPlayableMediaUrl(u) {
   return (
     /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(\?|$)/i.test(u) ||
     /\/api\/file\/|googleusercontent\.com|\/stream|\/download|workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(u)
+  );
+}
+
+function isHtmlLandingPage(u) {
+  return (
+    /\/file\/[a-zA-Z0-9_-]+/i.test(u) ||
+    /^https?:\/\/(www\.)?gofile\.io\/d\//i.test(u) ||
+    /^https?:\/\/[^/]*drive\.google\.com\/file\/d\//i.test(u)
   );
 }
 
@@ -627,7 +650,8 @@ function buildStreamObjects(s, baseUrl) {
 
   if (!rawUrl || isBlockedUrl(rawUrl)) return [];
 
-  if (IN_APP_ONLY) {
+  if (IN_APP_ONLY && !s._allowExternalFallback) {
+    if (isHtmlLandingPage(rawUrl)) return [];
     return [
       {
         name: `${sourceName} HTTP • ${q}`,
@@ -847,7 +871,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.7\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.9\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 
