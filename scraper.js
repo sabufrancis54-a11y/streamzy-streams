@@ -722,6 +722,7 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
     year ? `-${year}-malayalam` : '',
     year ? `-${year}-english` : '',
     year ? `-${year}-hindi-english-web-dl` : '',
+    tokens.includes('naruto') ? '-shippuden-s19-hindi' : '',
   ].filter(Boolean);
 
   for (const baseUrl of bases.slice(0, 2)) {
@@ -918,14 +919,14 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   }
 
   if (query && items.length === 0 && _depth === 0 && site.id === 'katmoviehd') {
-    for (const baseUrl of bases.slice(0, 2)) {
-      await searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes);
-      if (items.length > 0) break;
-    }
+    await searchKatMovieHdFallback(bases[0] || resolvedBase, query, seenUrls, items, probes);
   }
 
   if (query && items.length === 0 && _depth === 0 && site.id === 'pikahd') {
-    await searchPikaHdFallback(bases[0] || resolvedBase, query, seenUrls, items, probes);
+    await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
+    if (items.length === 0) {
+      await searchPikaHdFallback(bases[0] || resolvedBase, query, seenUrls, items, probes);
+    }
   }
 
   if (query && items.length === 0 && _depth === 0) {
