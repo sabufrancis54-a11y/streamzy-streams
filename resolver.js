@@ -24,7 +24,7 @@ function saveCache(c) {
 async function probe(url) {
   try {
     const res = await axios.get(url, {
-      timeout: 4500,
+      timeout: 7000,
       maxRedirects: 8,
       validateStatus: () => true,
       headers: { 'User-Agent': UA },
@@ -37,7 +37,7 @@ async function probe(url) {
     try { origin = new URL(finalUrl).origin; } catch (_) {}
     const body = typeof res.data === 'string' ? res.data : '';
     const blocked = /just a moment|cf-browser-verification|ddos-guard/i.test(body.slice(0, 2000));
-    return { ok: res.status < 400 && !!origin && !blocked && body.length > 400, origin, status: res.status };
+    return { ok: res.status < 500 && !!origin && !blocked && body.length > 200, origin, status: res.status };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -55,58 +55,36 @@ async function resolve(site) {
   const cache = loadCache();
   const now = Date.now();
   const cached = cache[site.id];
-  const primarySeed = (site.seeds && site.seeds[0]) || '';
+  const seeds = Array.isArray(site.seeds) ? site.seeds.filter(Boolean) : [];
+  const primarySeed = seeds[0] || '';
 
-  // Always prefer the primary seed if it responds cleanly, avoiding stale cached mirrors
-  if (primarySeed) {
-    if (cached?.primaryCheckedAt && now - cached.primaryCheckedAt < CACHE_TTL && cached?.primaryOk && cached?.base) {
-      return cached.base;
-    }
-    const pPrimary = await probe(primarySeed);
-    if (pPrimary.ok && pPrimary.origin) {
-      cache[site.id] = {
-        base: pPrimary.origin,
-        t: now,
-        primaryCheckedAt: now,
-        primaryOk: true,
-      };
-      saveCache(cache);
-      return pPrimary.origin;
-    }
-  }
-
-  if (cached?.base && now - cached.t < CACHE_TTL) {
+  if (cached?.base && now - cached.t < CACHE_TTL && cached?.ok) {
     return cached.base;
   }
-  if (cached?.base) {
-    const p = await probe(cached.base);
-    if (p.ok && p.origin) {
-      cache[site.id] = { base: p.origin, t: now, primaryCheckedAt: now, primaryOk: false };
-      saveCache(cache);
-      return p.origin;
-    }
-  }
-  for (const seed of (site.seeds || []).slice(1)) {
+
+  for (const seed of seeds) {
     const p = await probe(seed);
     if (p.ok && p.origin) {
-      cache[site.id] = { base: p.origin, t: now, primaryCheckedAt: now, primaryOk: false };
+      cache[site.id] = { base: p.origin, t: now, ok: true };
       saveCache(cache);
       return p.origin;
     }
   }
+
   if (site.mirrorsUrl) {
     try {
       const r = await axios.get(site.mirrorsUrl, { timeout: 10000, headers: { 'User-Agent': UA } });
       for (const host of extractDomains(r.data)) {
         const p = await probe(`https://${host}`);
         if (p.ok && p.origin) {
-          cache[site.id] = { base: p.origin, t: now, primaryCheckedAt: now, primaryOk: false };
+          cache[site.id] = { base: p.origin, t: now, ok: true };
           saveCache(cache);
           return p.origin;
         }
       }
     } catch (_) {}
   }
+
   return primarySeed || cached?.base || '';
 }
 

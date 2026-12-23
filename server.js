@@ -116,7 +116,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.5.5',
+    version: '4.5.7',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -323,16 +323,15 @@ function scoreCandidates(items, query) {
   const normQ = normTitle(query);
   const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
   if (!qTokens.length) return [];
-  const minScore = Math.max(2, Math.ceil(qTokens.length * 0.5));
+  const minScore = qTokens.length === 1 ? 2 : qTokens.length * 2;
 
   return items
     .map((it) => {
-      const normItem = normTitle(it.title);
+      const normItem = normTitle(`${it.title || ''} ${titleQueryFromUrl(it.pageUrl || '')}`);
       const itemTokens = new Set(normItem.split(' ').filter((t) => t.length >= 2));
       let score = 0;
       for (const t of qTokens) {
         if (itemTokens.has(t)) score += 2;
-        else if (normItem.includes(t)) score += 1;
       }
       if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 4;
       return { item: it, score, normLen: normItem.length };
@@ -354,8 +353,8 @@ function withTimeout(promise, ms) {
 }
 
 const _siteCircuit = new Map();
-const CIRCUIT_FAIL_THRESHOLD = 2;
-const CIRCUIT_COOLDOWN_MS = 10 * 60 * 1000;
+const CIRCUIT_FAIL_THRESHOLD = 3;
+const CIRCUIT_COOLDOWN_MS = 3 * 60 * 1000;
 
 function isSiteCoolingDown(siteId) {
   const st = _siteCircuit.get(siteId);
@@ -372,7 +371,7 @@ function recordSiteFailure(siteId) {
   st.fails += 1;
   if (st.fails >= CIRCUIT_FAIL_THRESHOLD) {
     st.until = Date.now() + CIRCUIT_COOLDOWN_MS;
-    console.warn(`[circuit] cooling down ${siteId} for 10m after ${st.fails} failures`);
+    console.warn(`[circuit] cooling down ${siteId} for 3m after ${st.fails} failures`);
   }
   _siteCircuit.set(siteId, st);
 }
@@ -381,7 +380,7 @@ function recordSiteSuccess(siteId) {
   _siteCircuit.delete(siteId);
 }
 
-function curateStreams(streams, { maxExternalPerSite = 6, maxTotal = 45 } = {}) {
+function curateStreams(streams, { maxExternalPerSite = 25, maxTotal = 200 } = {}) {
   const deduped = [];
   const seen = new Set();
   for (const s of streams || []) {
@@ -427,7 +426,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
   const sourceLabel = getSiteName(sourceSite);
   try {
-    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 30000);
+    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 35000);
     recordHosts(responseHosts);
     streams.forEach((s) => out.push({ ...s, sourceSite: s.sourceSite || sourceLabel }));
     if (streams.length) recordSiteSuccess(sourceSite.id);
@@ -446,10 +445,10 @@ async function extractAcrossSites(sourceSite, pageUrl) {
           return;
         }
         try {
-          const items = await withTimeout(searchSite(other, query), 12000);
+          const items = await withTimeout(searchSite(other, query), 14000);
           const matches = scoreCandidates(items, query).slice(0, 2);
           for (const match of matches) {
-            const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 22000);
+            const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 25000);
             recordHosts(responseHosts);
             streams.forEach((s) => out.push({ ...s, sourceSite: getSiteName(other) }));
           }
@@ -516,7 +515,7 @@ async function extractFromImdbId(rawId, type) {
           const candidates = [];
           const seenPages = new Set();
           for (const q of searchQueries) {
-            const items = await withTimeout(searchSite(site, q), 12000);
+            const items = await withTimeout(searchSite(site, q), 14000);
             for (const m of scoreCandidates(items, title)) {
               if (!seenPages.has(m.pageUrl)) {
                 seenPages.add(m.pageUrl);
@@ -533,7 +532,7 @@ async function extractFromImdbId(rawId, type) {
 
           await Promise.allSettled(
             candidates.slice(0, 2).map(async (match) => {
-              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 28000);
+              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 32000);
               recordHosts(responseHosts);
               for (const s of streams) {
                 out.push({
@@ -631,8 +630,8 @@ function buildStreamObjects(s, baseUrl) {
   if (IN_APP_ONLY) {
     return [
       {
-        name: `${sourceName} MIRROR • ${q}`,
-        title: `${header}\n${detailLine}\nProxy mirror`,
+        name: `${sourceName} HTTP • ${q}`,
+        title: `${header}\n${detailLine}\nHTTP stream mirror`,
         url: `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
         behaviorHints: { notWebReady: true, bingeGroup },
       },
@@ -833,7 +832,7 @@ app.get('/debug/stream', async (req, res) => {
   try {
     const extracted = await extractFromImdbId(imdb, type);
     const curated = curateStreams(extracted);
-    res.json({ count: curated.length, streams: curated.slice(0, 15) });
+    res.json({ count: curated.length, streams: curated.slice(0, 50) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -848,7 +847,7 @@ app.get('/debug/clearcache', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   res.type('text/plain').send(
-    `Streamzy Streams v4.5.5\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
+    `Streamzy Streams v4.5.7\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
   );
 });
 
@@ -861,4 +860,3 @@ async function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
-```[cite: 9, 10]

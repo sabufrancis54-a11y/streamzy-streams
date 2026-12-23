@@ -9,7 +9,7 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const http = axios.create({
-  timeout: 12000,
+  timeout: 14000,
   maxRedirects: 8,
   validateStatus: (s) => s >= 200 && s < 400,
   headers: {
@@ -137,14 +137,14 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
       const finalUrl = res.request?.res?.responseUrl || url;
       const isCfError =
         /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(html);
-      if (!isBlockedUrl(finalUrl) && html.length > 400 && !isCfError) {
+      if (!isBlockedUrl(finalUrl) && html.length > 200 && !isCfError) {
         return { html, finalUrl, reason: 'ok', rendererUsed: false };
       }
       lastReason = isCfError ? 'cf-challenge-or-5xx' : `short-html-${html.length}`;
     } catch (err) {
       lastReason = err.message || 'http-error';
     }
-    if (attempt === 0) await new Promise((r) => setTimeout(r, 350));
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
   }
 
   if (!allowRenderer) {
@@ -231,12 +231,13 @@ function parseSizeBytes(text) {
 
 function parseQuality(text) {
   const t = String(text || '');
-  if (/4K|2160P|UHD/i.test(t)) return '4K';
-  if (/1440P|2K/i.test(t)) return '1440p';
-  if (/1080P|FHD/i.test(t)) return '1080p';
-  if (/720P|HD/i.test(t)) return '720p';
-  if (/480P/i.test(t)) return '480p';
-  if (/360P/i.test(t)) return '360p';
+  if (/\b(?:4K|2160P|UHD)\b/i.test(t)) return '4K';
+  if (/\b(?:1440P|2K)\b/i.test(t)) return '1440p';
+  if (/\b(?:1080P|FHD)\b/i.test(t)) return '1080p';
+  if (/\b720P\b/i.test(t)) return '720p';
+  if (/\b480P\b/i.test(t)) return '480p';
+  if (/\b360P\b/i.test(t)) return '360p';
+  if (/\bHD\b/i.test(t)) return '720p';
   return 'AUTO';
 }
 
@@ -313,9 +314,9 @@ function tokenMatchStats(title, pageUrl, query) {
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
   const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
   if (total === 0) return true;
-  if (strict) return hits === total;
+  if (strict || total === 2) return hits === total;
   if (total === 1) return hits >= 1;
-  return ratio >= 0.5 && hits >= 2;
+  return ratio >= 0.67 && hits >= 2;
 }
 
 function withTimeout(promise, ms, label = 'timeout') {
@@ -499,12 +500,11 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
           return;
         }
         const title = titleFromSlug(abs);
+        if (!matchesQuery(title, abs, query, { strict: false })) return;
         const stats = tokenMatchStats(title, abs, query);
-        if (stats.hits >= 1 && (stats.total === 1 || stats.ratio >= 0.5)) {
-          seenUrls.add(abs);
-          scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
-          matched += 1;
-        }
+        seenUrls.add(abs);
+        scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
+        matched += 1;
       };
 
       for (const rawLoc of locs) considerLoc(rawLoc, target);
@@ -538,13 +538,13 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
 }
 
 async function searchSiteWithMeta(site, query = '', _depth = 0) {
-  const resolvedBase = await withTimeout(resolver.resolve(site), 5000, 'resolve-timeout').catch(
+  const resolvedBase = await withTimeout(resolver.resolve(site), 7000, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
   );
 
   const bases = [];
   const seenOrigins = new Set();
-  for (const u of [...(site.seeds || []), resolvedBase]) {
+  for (const u of [resolvedBase, ...(site.seeds || [])]) {
     const clean = String(u || '').replace(/\/+$/, '');
     const originKey = normalizeOrigin(clean);
     if (!clean || seenOrigins.has(originKey)) continue;
@@ -600,7 +600,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       try {
         const { html, reason, rendererUsed } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: site.id === 'katmoviehd', allowRenderer }),
-          9000,
+          10000,
           'search-timeout'
         );
         if (rendererUsed) rendererCalls += 1;
@@ -798,7 +798,7 @@ async function resolveHubCloud(url, found, responseHosts, meta = {}) {
     }
 
     await Promise.allSettled(
-      [...nextLinks].slice(0, 6).map(async (next) => {
+      [...nextLinks].slice(0, 8).map(async (next) => {
         if (VIDEO_EXT_RE.test(next) || /pixeldrain.*\/api\/file/i.test(next)) {
           addDirect(found, next, { ...meta, host: parseHost(next) });
           return;
@@ -855,7 +855,7 @@ async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
       }
     });
 
-    for (const cand of candidates.slice(0, 5)) {
+    for (const cand of candidates.slice(0, 6)) {
       if (/hubcloud\./i.test(cand)) await resolveHubCloud(cand, found, responseHosts, meta);
       else if (VIDEO_EXT_RE.test(cand)) addDirect(found, cand, { ...meta, host: parseHost(cand) });
     }
@@ -894,7 +894,7 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
             if (abs && !isImageOrProxyUrl(abs)) nested.push(abs);
           }
         });
-        for (const n of nested.slice(0, 4)) {
+        for (const n of nested.slice(0, 6)) {
           if (/hubcloud\./i.test(n)) await resolveHubCloud(n, found, responseHosts, meta);
           else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(n)) await resolveGdflix(n, found, responseHosts, meta);
           else if (VIDEO_EXT_RE.test(n) || /pixeldrain.*\/api\/file/i.test(n)) addDirect(found, n, { ...meta, host: parseHost(n) });
@@ -922,7 +922,7 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
             if (abs && !isImageOrProxyUrl(abs)) hc.push(abs);
           }
         });
-        for (const h of hc.slice(0, 4)) {
+        for (const h of hc.slice(0, 6)) {
           if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
           else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
           else addDirect(found, h, { ...meta, host: parseHost(h) });
@@ -1020,7 +1020,7 @@ async function extractStreams(pageUrl, site) {
       }
     });
 
-    await runPool(secondaryPages.slice(0, 6), 3, async (sec) => {
+    await runPool(secondaryPages.slice(0, 18), 4, async (sec) => {
       const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false, allowRenderer: false });
       if (isBlockedUrl(f2)) return;
       try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
@@ -1060,7 +1060,7 @@ async function extractStreams(pageUrl, site) {
       return true;
     });
 
-    await runPool(uniqueCandidates.slice(0, 12), 4, async (cand) => {
+    await runPool(uniqueCandidates.slice(0, 30), 5, async (cand) => {
       await resolveDownload(cand.href, found, responseHosts, cand.meta);
     });
   } catch (err) {
