@@ -24,7 +24,7 @@ module.exports = [
     id: 'mallumv',
     name: 'MalluMV',
     seeds: ['https://mallumv.study'],
-    searchPaths: ['/?s={q}'],
+    searchPaths: ['/search/{q}', '/?s={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -67,3 +67,13 @@ module.exports = [
     embedHosts: KATMOVIEHD_EMBED_HOSTS,
   },
 ];
+```[cite: 8]
+
+Deploy and verify with:
+
+```powershell
+cd C:\Users\USER\stremio-adult-scraper
+node -c sites.js
+git add sites.js
+git commit -m "fix(sites): use /search/{q} first for mallumv and prune dead seeds"
+git push origin main
