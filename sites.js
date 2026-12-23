@@ -23,15 +23,15 @@ module.exports = [
   {
     id: 'mallumv',
     name: 'MalluMV',
-    seeds: ['https://mallumv.study', 'https://mallumv.live', 'https://mallumv.xyz'],
-    searchPaths: ['/?s={q}', '/search.php?q={q}'],
+    seeds: ['https://mallumv.study'],
+    searchPaths: ['/?s={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
     id: 'dvdplay',
     name: 'DVDPlay',
-    seeds: ['https://dvdplay.love', 'https://dvdplay.site'],
-    searchPaths: ['/?s={q}', '/search.php?q={q}'],
+    seeds: ['https://dvdplay.love'],
+    searchPaths: ['/?s={q}'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {

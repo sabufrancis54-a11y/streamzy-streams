@@ -42,6 +42,7 @@ const STOP_QUERY_TOKENS = new Set([
 const _searchCache = new Map();
 const _streamCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
+const SEARCH_EMPTY_TTL = 20 * 1000;
 const STREAM_TTL = 12 * 60 * 1000;
 const STREAM_EMPTY_TTL = 30 * 1000;
 
@@ -619,7 +620,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
   const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
   const cached = _searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : 30000)) {
+  if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : SEARCH_EMPTY_TTL)) {
     return { items: cached.items, debug: { ...(cached.debug || {}), cacheHit: true } };
   }
 
