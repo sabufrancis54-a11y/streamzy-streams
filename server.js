@@ -131,12 +131,21 @@ function buildManifest(baseUrl) {
     });
   }
 
+  const hasBg = [
+    path.join(__dirname, 'background.jpg'),
+    path.join(__dirname, 'background.png'),
+    path.join(__dirname, 'assets', 'background.jpg'),
+    path.join(__dirname, 'assets', 'background.png'),
+  ].some((f) => fs.existsSync(f));
+  const backgroundUrl = hasBg ? `${baseUrl}/background.jpg` : undefined;
+
   return {
     id: 'org.stremio.streamzy',
-    version: '4.6.2',
+    version: '4.7.0',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
+    ...(backgroundUrl ? { background: backgroundUrl } : {}),
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'],
     catalogs,
@@ -347,8 +356,10 @@ function titleMatchesTarget(candidateTitle, targetQuery) {
 function scoreCandidates(items, query) {
   const normQ = normTitle(query);
   const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
-  if (!qTokens.length) return [];
-  const minScore = qTokens.length === 1 ? 2 : qTokens.length * 2;
+  if (!qTokens.length) return items.slice(0, 5);
+
+  // Require ~50% of tokens (min 1). Prevents zero results on long titles.
+  const minScore = Math.max(2, Math.ceil(qTokens.length * 0.5) * 2);
 
   const scored = items
     .map((it) => {
@@ -357,14 +368,18 @@ function scoreCandidates(items, query) {
       let score = 0;
       for (const t of qTokens) {
         if (itemTokens.has(t)) score += 2;
+        else if (normItem.includes(t)) score += 1;
       }
       if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 4;
+      // soft year bonus handled by caller
       return { item: it, score, normLen: normItem.length };
     })
     .sort((a, b) => b.score - a.score || a.normLen - b.normLen);
 
   const filtered = scored.filter((x) => x.score >= minScore);
-  return (filtered.length ? filtered : scored.slice(0, 3)).map((x) => x.item);
+  // Always keep top matches so DVDPlay/MovieNation/etc still contribute
+  const pool = filtered.length ? filtered : scored.filter((x) => x.score > 0).slice(0, 5);
+  return (pool.length ? pool : scored.slice(0, 3)).map((x) => x.item);
 }
 
 const _dynamicAllowedHosts = new Set();
@@ -629,13 +644,13 @@ async function extractFromImdbId(rawId, type) {
 
           const siteStreams = [];
           await Promise.allSettled(
-            candidates.slice(0, 2).map(async (match) => {
+            candidates.slice(0, 4).map(async (match) => {
               const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
               for (const s of streams) {
                 const candidateLabel = s.releaseTitle || match.title || '';
                 if (!titleMatchesTarget(candidateLabel, title)) continue;
-                if (year && /\b(19|20)\d{2}\b/.test(candidateLabel) && !candidateLabel.includes(String(year))) continue;
+                // year is soft preference only — do not drop streams when year text differs
 
                 siteStreams.push({
                   ...s,
@@ -740,16 +755,24 @@ function buildStreamObjects(s, baseUrl) {
       },
     ];
 
-    const sizeBytes = s.sizeBytes || 0;
-    const is4K = /4K|2160/i.test(q);
-    if (sizeBytes <= 3 * 1024 * 1024 * 1024 && !is4K) {
-      streams.push({
-        name: `${sourceName} PROXY • ${q}`,
-        title: `${header}\n${detailLine}\nProxy fallback`,
-        url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
-        behaviorHints: { notWebReady: isHls || isMkv, bingeGroup },
-      });
-    }
+    // Always offer proxy — critical for 4K/SDR/large mkv to reduce buffering
+    // (player gets stable Range + Referer through our edge)
+    streams.push({
+      name: `${sourceName} PROXY • ${q}`,
+      title: `${header}\n${detailLine}\nProxy (best for 4K / large files)`,
+      url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
+      behaviorHints: {
+        notWebReady: true,
+        bingeGroup,
+        ...(filename ? { filename } : {}),
+        proxyHeaders: {
+          request: {
+            'User-Agent': USER_AGENT,
+            ...(host ? { Referer: `https://${host}/` } : {}),
+          },
+        },
+      },
+    });
     return streams;
   }
 
@@ -1071,11 +1094,106 @@ app.get('/debug/clearcache', (_req, res) => {
   res.json({ ok: true, cleared: true });
 });
 
+app.get('/background.jpg', (_req, res) => {
+  const bg = [
+    path.join(__dirname, 'background.jpg'),
+    path.join(__dirname, 'background.png'),
+    path.join(__dirname, 'assets', 'background.jpg'),
+    path.join(__dirname, 'assets', 'background.png'),
+  ].find((f) => fs.existsSync(f));
+  if (!bg) return res.status(404).send('no background');
+  res.setHeader('Content-Type', detectImageMime(bg));
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  fs.createReadStream(bg).pipe(res);
+});
+
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
-  res.type('text/plain').send(
-    `Streamzy Streams v4.6.2\nInstall: ${baseUrl}/manifest.json\nDebug: ${baseUrl}/debug/search?site=mallumv&q=premam\n`
-  );
+  const install = `${baseUrl}/manifest.json`;
+  const hasBg = [
+    path.join(__dirname, 'background.jpg'),
+    path.join(__dirname, 'background.png'),
+    path.join(__dirname, 'assets', 'background.jpg'),
+    path.join(__dirname, 'assets', 'background.png'),
+  ].some((f) => fs.existsSync(f));
+  const logo = findLocalLogo() ? `${baseUrl}/logo.png` : '';
+  const bgCss = hasBg
+    ? `background: linear-gradient(rgba(0,0,0,.72), rgba(0,0,0,.85)), url('${baseUrl}/background.jpg') center/cover fixed;`
+    : 'background: radial-gradient(ellipse at top, #1a1a2e 0%, #0d0d14 70%);';
+
+  res.type('html').send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Streamzy Streams</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{min-height:100vh;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#f2f2f2;${bgCss}}
+  .wrap{max-width:720px;margin:0 auto;padding:48px 20px 64px}
+  .card{background:rgba(18,18,28,.82);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:28px 24px;backdrop-filter:blur(10px);box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  .brand{display:flex;align-items:center;gap:14px;margin-bottom:18px}
+  .brand img{width:56px;height:56px;border-radius:12px;object-fit:cover}
+  h1{font-size:1.55rem;font-weight:700;letter-spacing:.2px}
+  .sub{opacity:.7;font-size:.92rem;margin-top:4px}
+  .row{margin-top:22px}
+  label{display:block;font-size:.78rem;text-transform:uppercase;letter-spacing:.08em;opacity:.55;margin-bottom:8px}
+  .install{display:flex;gap:8px;flex-wrap:wrap}
+  input{flex:1;min-width:200px;background:#0c0c14;border:1px solid rgba(255,255,255,.12);color:#fff;border-radius:10px;padding:12px 14px;font-size:.92rem}
+  button,a.btn{appearance:none;border:0;border-radius:10px;padding:12px 16px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+  .primary{background:#6c5ce7;color:#fff}
+  .primary:hover{background:#7f71ef}
+  .ghost{background:rgba(255,255,255,.08);color:#fff}
+  .sites{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-top:10px}
+  .chip{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:10px 12px;font-size:.88rem}
+  .chip b{display:block;margin-bottom:2px}
+  .chip span{opacity:.55;font-size:.78rem}
+  .foot{margin-top:22px;opacity:.5;font-size:.8rem;line-height:1.5}
+  code{background:rgba(255,255,255,.08);padding:1px 6px;border-radius:4px}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="brand">
+        ${logo ? `<img src="${logo}" alt="logo"/>` : ''}
+        <div>
+          <h1>Streamzy Streams</h1>
+          <div class="sub">v4.7.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
+        </div>
+      </div>
+
+      <div class="row">
+        <label>Install in Stremio</label>
+        <div class="install">
+          <input id="m" readonly value="${install}"/>
+          <button class="primary" onclick="navigator.clipboard.writeText(document.getElementById('m').value)">Copy</button>
+          <a class="btn ghost" href="${install}" target="_blank">Open manifest</a>
+        </div>
+      </div>
+
+      <div class="row">
+        <label>Sources (auto domain rotation)</label>
+        <div class="sites">
+          <div class="chip"><b>MalluMV</b><span>movies / regional</span></div>
+          <div class="chip"><b>DVDPlay</b><span>movies / series</span></div>
+          <div class="chip"><b>MovieNation</b><span>multi-lang</span></div>
+          <div class="chip"><b>PikaHD</b><span>anime</span></div>
+          <div class="chip"><b>KatMovieHD</b><span>premium mirrors</span></div>
+        </div>
+      </div>
+
+      <div class="foot">
+        Global search uses IMDb IDs and queries <b>all 5 sites</b> in parallel.<br/>
+        Domains auto-update via seed probe cache.<br/>
+        Debug: <code>${baseUrl}/debug/search?site=mallumv&q=premam</code>
+        · <code>${baseUrl}/debug/stream?imdb=tt3978720</code><br/>
+        Drop <code>logo.png</code> and <code>background.jpg</code> next to server.js for branding.
+      </div>
+    </div>
+  </div>
+</body>
+</html>`);
 });
 
 app.use((_req, res) => res.status(404).send('Not found'));
