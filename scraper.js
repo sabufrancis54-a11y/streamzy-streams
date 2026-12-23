@@ -828,7 +828,7 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
   const baseSlug = tokens.join('-');
   const yearCandidates = year ? [year] : ['2026', '2025', '2024'];
   const suffixes = site?.id === 'pikahd'
-    ? ['', '-anime', '-season-1', '-batch', '-dual-audio', '-subbed', '-dubbed']
+    ? ['', '-anime', '-season-1', '-batch', '-dual-audio', '-subbed', '-dubbed', '-hindi']
     : [
         '',
         '-hindi',
@@ -838,8 +838,8 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
         '-anime',
         '-season-1',
         ...yearCandidates.flatMap((y) => [
-          `-${y}`,
           `-${y}-hindi`,
+          `-${y}`,
           `-${y}-tamil`,
           `-${y}-malayalam`,
           `-${y}-english`,
@@ -1043,20 +1043,13 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (items.length > 0 && effectiveQuery) break;
   }
 
-  if (effectiveQuery && items.length === 0 && _depth === 0 && site.id === 'katmoviehd') {
-    await searchKatMovieHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
-  }
-
-  if (effectiveQuery && items.length === 0 && _depth === 0 && site.id === 'pikahd') {
-    await probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes);
-    if (items.length === 0) {
-      await searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
-    }
-  }
-
   if (effectiveQuery && items.length === 0 && _depth === 0) {
     await probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes);
-    if (items.length === 0 && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
+    if (items.length === 0 && site.id === 'katmoviehd') {
+      await searchKatMovieHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
+    } else if (items.length === 0 && site.id === 'pikahd') {
+      await searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
+    } else if (items.length === 0) {
       await searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes);
     }
   }
@@ -1577,3 +1570,9 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
+```[cite: 7]
+
+### Quick check
+```powershell
+Set-Location C:\Users\USER\stremio-adult-scraper
+node -c scraper.js; node -c server.js
