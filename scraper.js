@@ -557,8 +557,8 @@ function remapHostIfNeeded(absUrl, preferredBaseUrl) {
 async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
   const isKmhd = /katmoviehd/i.test(String(baseUrl || ''));
   const sources = isKmhd
-    ? ['https://katmoviehd.top/post-sitemap.xml', '/post-sitemap.xml', '/sitemap_index.xml', '/feed/']
-    : ['/post-sitemap.xml', '/sitemap_index.xml', '/feed/'];
+    ? ['https://katmoviehd.top/post-sitemap.xml', '/post-sitemap.xml', '/sitemap_index.xml', '/feed']
+    : ['/post-sitemap.xml', '/sitemap_index.xml', '/feed'];
   const scored = [];
   for (const rel of sources) {
     if (scored.length >= 30) break;
@@ -567,7 +567,7 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
     try {
       const { html, reason } = await withTimeout(
         fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
-        6000,
+        4500,
         'kmhd-fallback-timeout'
       );
       if (!html) {
@@ -601,13 +601,23 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
         matched += 1;
       };
       for (const rawLoc of locs) considerLoc(rawLoc, target);
+      if (matched === 0 && /\/feed$/i.test(target)) {
+        const $ = cheerio.load(String(html));
+        const feedItems = [];
+        extractCandidateCards($, target, seenUrls, query, false, feedItems);
+        for (const it of feedItems) {
+          const stats = tokenMatchStats(it.title, it.pageUrl, query);
+          scored.push({ title: it.title, pageUrl: it.pageUrl, poster: it.poster || '', hits: stats.hits, ratio: stats.ratio });
+          matched += 1;
+        }
+      }
       probes.push({ target, htmlLen: html.length, matched, fallback: 'katmoviehd' });
       if (scored.length < 8) {
         for (const child of childSitemaps) {
           try {
             const { html: cHtml } = await withTimeout(
               fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
-              5000,
+              4000,
               'kmhd-child-timeout'
             );
             for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
@@ -630,8 +640,6 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
 async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
   const sources = [
     'https://pikahd.co/post-sitemap.xml',
-    'https://pikahd.co/sitemap_index.xml',
-    'https://new.pikahd.co/sitemap_index.xml',
   ];
   const scored = [];
   for (const target of sources) {
@@ -639,7 +647,7 @@ async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
     try {
       const { html, reason } = await withTimeout(
         fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
-        6000,
+        3500,
         'pikahd-fallback-timeout'
       );
       if (!html) {
@@ -657,7 +665,7 @@ async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
         const abs = absoluteUrl(sourceBase, rawLoc);
         if (!abs || seenUrls.has(abs)) return;
         if (/sitemap.*\.xml$/i.test(abs)) {
-          if (/post/i.test(abs) && childSitemaps.length < 3) childSitemaps.push(abs);
+          if (/post/i.test(abs) && childSitemaps.length < 1) childSitemaps.push(abs);
           return;
         }
         let pathname = '';
@@ -672,12 +680,12 @@ async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
       };
       for (const rawLoc of locs) considerLoc(rawLoc, target);
       probes.push({ target, htmlLen: html.length, matched, fallback: 'pikahd' });
-      if (scored.length < 8) {
+      if (scored.length === 0 && matched > 0) {
         for (const child of childSitemaps) {
           try {
             const { html: cHtml } = await withTimeout(
               fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
-              5000,
+              3000,
               'pikahd-child-timeout'
             );
             for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
@@ -910,10 +918,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   }
 
   if (query && items.length === 0 && _depth === 0 && site.id === 'pikahd') {
-    for (const baseUrl of bases.slice(0, 2)) {
-      await searchPikaHdFallback(baseUrl, query, seenUrls, items, probes);
-      if (items.length > 0) break;
-    }
+    await searchPikaHdFallback(bases[0] || resolvedBase, query, seenUrls, items, probes);
   }
 
   if (query && items.length === 0 && _depth === 0) {
