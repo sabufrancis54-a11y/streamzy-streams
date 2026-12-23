@@ -444,6 +444,7 @@ function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
       $el.attr('title') ||
       $el.text() ||
       '';
+    if (query && /^\s*home\s*$/i.test(String(rawTitle || ''))) return;
     const title = cleanTitle(rawTitle, pageUrl);
     if (!title || title.length < 2) return;
     const isRootOrHome =
@@ -849,9 +850,20 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     }
   }
 
+  const filteredItems = query
+    ? items.filter((it) => {
+        if (/^\s*home\s*$/i.test(String(it.title || ''))) return false;
+        try {
+          const p = new URL(it.pageUrl).pathname.replace(/\/+$/, '');
+          if (p === '' || p === '/index.html') return false;
+        } catch (_) {}
+        return true;
+      })
+    : items;
+
   const debug = { siteId: site.id, query, resolvedBase, bases, rendererCalls, cacheHit: false, probes };
-  _searchCache.set(cacheKey, { t: Date.now(), items, debug });
-  return { items, debug };
+  _searchCache.set(cacheKey, { t: Date.now(), items: filteredItems, debug });
+  return { items: filteredItems, debug };
 }
 
 async function searchSite(site, query = '', _depth = 0) {
