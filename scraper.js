@@ -12,6 +12,7 @@ const HTTP_TIMEOUT_MS = Number(process.env.SCRAPER_TIMEOUT_MS) || 10000;
 const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 48;
 const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
 const MAX_SEARCH_RENDERER_CALLS = Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 2;
+const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
 
 const http = axios.create({
   timeout: HTTP_TIMEOUT_MS,
@@ -46,6 +47,7 @@ const STOP_QUERY_TOKENS = new Set([
 
 const _searchCache = new Map();
 const _streamCache = new Map();
+const _sitemapCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
 const SEARCH_EMPTY_TTL = 15 * 1000;
 const STREAM_TTL = 12 * 60 * 1000;
@@ -54,6 +56,7 @@ const STREAM_EMPTY_TTL = 20 * 1000;
 function clearCache() {
   _searchCache.clear();
   _streamCache.clear();
+  _sitemapCache.clear();
 }
 
 function isBlockedUrl(u) {
@@ -130,6 +133,57 @@ function cleanTitle(rawTitle, pageUrl = '') {
   return cleaned;
 }
 
+function isSvelteKitLoadingShell(html) {
+  const raw = String(html || '');
+  if (!raw) return false;
+  const hasPlaceholder = /placehold\.co\/400/i.test(raw);
+  const hasLoadingH1 = /<h1[^>]*>\s*loading\.{0,3}\s*<\/h1>/i.test(raw);
+  const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const titleText = (titleMatch ? titleMatch[1] : '').replace(/\s+/g, ' ').trim();
+  const isGenericTitle = !titleText || /^(?:home|loading\.{0,3}|404|not found)$/i.test(titleText);
+  return (hasLoadingH1 && isGenericTitle) || (hasPlaceholder && isGenericTitle);
+}
+
+function extractJsonLdMetadata(html, pageUrl) {
+  const out = { title: '', poster: '', urls: [] };
+  const raw = String(html || '');
+  const matches = raw.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) || [];
+  for (const block of matches) {
+    const body = block.replace(/^<script[^>]*>|<\/script>$/gi, '').trim();
+    if (!body) continue;
+    try {
+      const parsed = JSON.parse(body);
+      const nodes = [];
+      const visit = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          for (const n of node) visit(n);
+          return;
+        }
+        nodes.push(node);
+        if (Array.isArray(node['@graph'])) visit(node['@graph']);
+      };
+      visit(parsed);
+      for (const n of nodes) {
+        const candTitle = n.headline || n.name || '';
+        if (!out.title && typeof candTitle === 'string' && !/^(?:home|loading\.{0,3}|title)$/i.test(candTitle.trim())) {
+          out.title = cleanTitle(candTitle, pageUrl);
+        }
+        const img = typeof n.image === 'string' ? n.image : n.image?.url || '';
+        if (!out.poster && img && !/placehold\.co/i.test(img) && !BAD_POSTER_RE.test(img)) {
+          out.poster = absoluteUrl(pageUrl, img) || '';
+        }
+        const candUrl = typeof n.url === 'string' ? n.url : '';
+        if (candUrl) {
+          const abs = absoluteUrl(pageUrl, candUrl);
+          if (abs) out.urls.push(abs);
+        }
+      }
+    } catch (_) {}
+  }
+  return out;
+}
+
 // Lightweight packer unpacker for JS-gated players/link revealers
 function unpackPackerJs(html) {
   const chunks = [String(html || '')];
@@ -151,7 +205,7 @@ function unpackPackerJs(html) {
   return chunks.join('\n');
 }
 
-async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = true } = {}) {
+async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = true, rejectSoftShell = false } = {}) {
   if (!url || isBlockedUrl(url)) {
     return { html: '', finalUrl: url, reason: 'blocked-or-empty-url', rendererUsed: false };
   }
@@ -165,6 +219,10 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
       const isCfError =
         /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(rawHtml);
       if (!isBlockedUrl(finalUrl) && rawHtml.length > 20 && !isCfError) {
+        if (rejectSoftShell && isSvelteKitLoadingShell(rawHtml)) {
+          lastReason = 'sveltekit-soft-shell';
+          break;
+        }
         return { html: unpackPackerJs(rawHtml), finalUrl, reason: 'ok', rendererUsed: false };
       }
       lastReason = isCfError ? 'cf-challenge-or-5xx' : `short-html-${rawHtml.length}`;
@@ -554,40 +612,48 @@ function remapHostIfNeeded(absUrl, preferredBaseUrl) {
   return absUrl;
 }
 
-async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
-  const isKmhd = /katmoviehd/i.test(String(baseUrl || ''));
-  const sources = isKmhd
-    ? ['https://katmoviehd.top/post-sitemap.xml', '/post-sitemap.xml', '/sitemap_index.xml', '/feed']
-    : ['/post-sitemap.xml', '/sitemap_index.xml', '/feed'];
+async function getCachedSitemapUrls(target, timeoutMs, label) {
+  const cached = _sitemapCache.get(target);
+  if (cached && Date.now() - cached.t < SITEMAP_CACHE_TTL_MS) {
+    return { urls: cached.urls, htmlLen: cached.htmlLen, reason: 'cache-hit' };
+  }
+  const { html, reason } = await withTimeout(
+    fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
+    timeoutMs,
+    label
+  );
+  if (!html) return { urls: [], htmlLen: 0, reason };
+  const locs = new Set();
+  for (const m of html.match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
+    const u = m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim();
+    if (u) locs.add(u);
+  }
+  const urls = [...locs];
+  _sitemapCache.set(target, { t: Date.now(), urls, htmlLen: html.length });
+  return { urls, htmlLen: html.length, reason };
+}
+
+async function searchSitemapIndex(siteId, baseUrl, query, seenUrls, items, probes, { sources, timeoutMs, label, maxChildren }) {
   const scored = [];
   for (const rel of sources) {
     if (scored.length >= 30) break;
     const target = absoluteUrl(baseUrl, rel);
     if (!target) continue;
     try {
-      const { html, reason } = await withTimeout(
-        fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
-        4500,
-        'kmhd-fallback-timeout'
-      );
-      if (!html) {
-        probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html', fallback: 'katmoviehd' });
+      const { urls, htmlLen, reason } = await getCachedSitemapUrls(target, timeoutMs, label);
+      if (!urls.length && htmlLen === 0) {
+        probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html', fallback: siteId });
         continue;
-      }
-      const locs = new Set();
-      for (const m of html.match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
-        const u = m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim();
-        if (u) locs.add(u);
       }
       const childSitemaps = [];
       let matched = 0;
       const considerLoc = (rawLoc, sourceBase) => {
         const rawAbs = absoluteUrl(sourceBase, rawLoc);
         if (!rawAbs) return;
-        const abs = remapHostIfNeeded(rawAbs, baseUrl);
+        const abs = siteId === 'katmoviehd' ? remapHostIfNeeded(rawAbs, baseUrl) : rawAbs;
         if (seenUrls.has(abs)) return;
         if (/sitemap.*\.xml$/i.test(abs)) {
-          if (/post/i.test(abs) && childSitemaps.length < 3) childSitemaps.push(abs);
+          if (/post/i.test(abs) && childSitemaps.length < maxChildren) childSitemaps.push(abs);
           return;
         }
         let pathname = '';
@@ -600,9 +666,10 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
         scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
         matched += 1;
       };
-      for (const rawLoc of locs) considerLoc(rawLoc, target);
+      for (const rawLoc of urls) considerLoc(rawLoc, target);
       if (matched === 0 && /\/feed$/i.test(target)) {
-        const $ = cheerio.load(String(html));
+        const { html } = await fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false });
+        const $ = cheerio.load(String(html || ''));
         const feedItems = [];
         extractCandidateCards($, target, seenUrls, query, false, feedItems);
         for (const it of feedItems) {
@@ -611,24 +678,18 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
           matched += 1;
         }
       }
-      probes.push({ target, htmlLen: html.length, matched, fallback: 'katmoviehd' });
-      if (scored.length < 8) {
+      probes.push({ target, htmlLen, matched, fallback: siteId });
+      if (scored.length < 8 && childSitemaps.length) {
         for (const child of childSitemaps) {
           try {
-            const { html: cHtml } = await withTimeout(
-              fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
-              4000,
-              'kmhd-child-timeout'
-            );
-            for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
-              considerLoc(m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim(), child);
-            }
+            const childRes = await getCachedSitemapUrls(child, Math.min(timeoutMs, 6000), `${label}-child`);
+            for (const rawLoc of childRes.urls) considerLoc(rawLoc, child);
           } catch (_) {}
         }
       }
       if (scored.length >= 12) break;
     } catch (err) {
-      probes.push({ target, error: err.message, fallback: 'katmoviehd' });
+      probes.push({ target, error: err.message, fallback: siteId });
     }
   }
   scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
@@ -637,72 +698,26 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
   }
 }
 
+async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
+  const isKmhd = /katmoviehd/i.test(String(baseUrl || ''));
+  const sources = isKmhd
+    ? ['https://katmoviehd.top/post-sitemap.xml', '/feed']
+    : ['/post-sitemap.xml', '/sitemap_index.xml', '/feed'];
+  await searchSitemapIndex('katmoviehd', baseUrl, query, seenUrls, items, probes, {
+    sources,
+    timeoutMs: 6500,
+    label: 'kmhd-fallback-timeout',
+    maxChildren: 2,
+  });
+}
+
 async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
-  const sources = [
-    'https://pikahd.co/post-sitemap.xml',
-  ];
-  const scored = [];
-  for (const target of sources) {
-    if (scored.length >= 30) break;
-    try {
-      const { html, reason } = await withTimeout(
-        fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
-        3500,
-        'pikahd-fallback-timeout'
-      );
-      if (!html) {
-        probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html', fallback: 'pikahd' });
-        continue;
-      }
-      const locs = new Set();
-      for (const m of html.match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
-        const u = m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim();
-        if (u) locs.add(u);
-      }
-      const childSitemaps = [];
-      let matched = 0;
-      const considerLoc = (rawLoc, sourceBase) => {
-        const abs = absoluteUrl(sourceBase, rawLoc);
-        if (!abs || seenUrls.has(abs)) return;
-        if (/sitemap.*\.xml$/i.test(abs)) {
-          if (/post/i.test(abs) && childSitemaps.length < 1) childSitemaps.push(abs);
-          return;
-        }
-        let pathname = '';
-        try { pathname = new URL(abs).pathname; } catch (_) { return; }
-        if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) return;
-        const title = titleFromSlug(abs);
-        if (!matchesQuery(title, abs, query, { strict: false })) return;
-        const stats = tokenMatchStats(title, abs, query);
-        seenUrls.add(abs);
-        scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
-        matched += 1;
-      };
-      for (const rawLoc of locs) considerLoc(rawLoc, target);
-      probes.push({ target, htmlLen: html.length, matched, fallback: 'pikahd' });
-      if (scored.length === 0 && matched > 0) {
-        for (const child of childSitemaps) {
-          try {
-            const { html: cHtml } = await withTimeout(
-              fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
-              3000,
-              'pikahd-child-timeout'
-            );
-            for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
-              considerLoc(m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim(), child);
-            }
-          } catch (_) {}
-        }
-      }
-      if (scored.length >= 12) break;
-    } catch (err) {
-      probes.push({ target, error: err.message, fallback: 'pikahd' });
-    }
-  }
-  scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
-  for (const row of scored.slice(0, 15)) {
-    items.push({ title: row.title, pageUrl: row.pageUrl, poster: row.poster });
-  }
+  await searchSitemapIndex('pikahd', baseUrl, query, seenUrls, items, probes, {
+    sources: ['https://pikahd.co/post-sitemap.xml'],
+    timeoutMs: 14000,
+    label: 'pikahd-fallback-timeout',
+    maxChildren: 1,
+  });
 }
 
 async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
@@ -710,41 +725,45 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
   if (!tokens.length) return;
   const year = (String(query).match(/\b(19|20)\d{2}\b/) || [])[0] || '';
   const baseSlug = tokens.join('-');
+  const yearCandidates = year ? [year] : ['2026', '2025', '2024'];
   const suffixes = [
     '',
     '-hindi',
     '-malayalam',
     '-tamil',
     '-english',
-    year ? `-${year}` : '',
-    year ? `-${year}-hindi` : '',
-    year ? `-${year}-tamil` : '',
-    year ? `-${year}-malayalam` : '',
-    year ? `-${year}-english` : '',
-    year ? `-${year}-hindi-english-web-dl` : '',
-    tokens.includes('naruto') ? '-shippuden-s19-hindi' : '',
-  ].filter(Boolean);
+    ...yearCandidates.flatMap((y) => [
+      `-${y}`,
+      `-${y}-hindi`,
+      `-${y}-tamil`,
+      `-${y}-malayalam`,
+      `-${y}-english`,
+      `-${y}-hindi-english-web-dl`,
+    ]),
+  ];
 
-  for (const baseUrl of bases.slice(0, 2)) {
+  for (const baseUrl of bases.slice(0, 1)) {
     for (const sfx of suffixes) {
       const target = absoluteUrl(baseUrl, `/${baseSlug}${sfx}`);
       if (!target || seenUrls.has(target)) continue;
       try {
         const { html, finalUrl, reason } = await withTimeout(
-          fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
-          5000,
+          fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false, rejectSoftShell: true }),
+          4500,
           'slug-probe-timeout'
         );
-        if (!html || /404|not found/i.test(reason)) continue;
+        if (!html || /404|not found|sveltekit-soft-shell/i.test(reason)) continue;
+        const ld = extractJsonLdMetadata(html, finalUrl);
         const $ = cheerio.load(html);
         const h1Text = $('h1').first().text().replace(/\s+/g, ' ').trim();
         const titleTag = $('title').first().text().replace(/\s+/g, ' ').trim();
-        if (/^(?:loading\.{0,3}|home)$/i.test(h1Text) && /^(?:loading\.{0,3}|home)$/i.test(titleTag)) continue;
-        if (/placehold\.co/i.test(html) && /^(?:home|loading\.{0,3})$/i.test(titleTag)) continue;
-        const title = cleanTitle($('h1, .entry-title, .post-title, title').first().text(), finalUrl);
+        if (/^(?:loading\.{0,3}|home)$/i.test(h1Text) && /^(?:loading\.{0,3}|home)$/i.test(titleTag) && !ld.title) {
+          continue;
+        }
+        const title = ld.title || cleanTitle($('h1, .entry-title, .post-title, title').first().text(), finalUrl);
         if (!matchesQuery(title, finalUrl, query, { strict: false })) continue;
         seenUrls.add(finalUrl);
-        items.push({ title, pageUrl: finalUrl, poster: '' });
+        items.push({ title, pageUrl: finalUrl, poster: ld.poster || '' });
         probes.push({ target: finalUrl, matched: 1, fallback: 'direct-slug' });
         return;
       } catch (_) {}
@@ -933,7 +952,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
   }
 
-  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd') {
+  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd') {
     const recent = await withTimeout(searchSite(site, '', 1), 7000, 'recent-timeout').catch(() => []);
     for (const it of recent) {
       if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query, { strict: false })) {
@@ -976,7 +995,6 @@ function collectMediaUrlsFromText(text, baseUrl) {
       out.add(abs);
     }
   }
-  // Base64-encoded URLs inside data-* or JS assignments
   const b64Matches = str.match(/\b[A-Za-z0-9+/]{24,}={0,2}\b/g) || [];
   for (const b64 of b64Matches.slice(0, 40)) {
     try {
@@ -1237,8 +1255,9 @@ async function extractStreams(pageUrl, site) {
     fetchReason = reason;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
+    const ld = extractJsonLdMetadata(html, finalUrl);
     const $ = cheerio.load(String(html || ''));
-    const pageTitle = cleanTitle(
+    const pageTitle = ld.title || cleanTitle(
       $('h1, .entry-title, .post-title, title, .mainTitle')
         .first()
         .text()
@@ -1285,6 +1304,12 @@ async function extractStreams(pageUrl, site) {
       if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) candidates.push({ href: abs, meta });
       else if (/\/(download|links?|get-?link|mirror|file|watch|internal)\b/i.test(abs)) secondaryPages.push({ href: abs, meta });
     });
+
+    for (const u of ld.urls) {
+      if (FILE_HOSTS.test(u) || VIDEO_EXT_RE.test(u)) {
+        candidates.push({ href: u, meta: buildMeta(u, '', pageTitle) });
+      }
+    }
 
     await runPool(secondaryPages.slice(0, SECONDARY_PAGE_CAP), 6, async (sec) => {
       const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false, allowRenderer: false });
