@@ -555,7 +555,10 @@ function remapHostIfNeeded(absUrl, preferredBaseUrl) {
 }
 
 async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
-  const sources = ['/post-sitemap.xml', '/sitemap_index.xml', '/feed/'];
+  const isKmhd = /katmoviehd/i.test(String(baseUrl || ''));
+  const sources = isKmhd
+    ? ['https://katmoviehd.top/post-sitemap.xml', '/post-sitemap.xml', '/sitemap_index.xml', '/feed/']
+    : ['/post-sitemap.xml', '/sitemap_index.xml', '/feed/'];
   const scored = [];
   for (const rel of sources) {
     if (scored.length >= 30) break;
@@ -616,6 +619,76 @@ async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes)
       if (scored.length >= 12) break;
     } catch (err) {
       probes.push({ target, error: err.message, fallback: 'katmoviehd' });
+    }
+  }
+  scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
+  for (const row of scored.slice(0, 15)) {
+    items.push({ title: row.title, pageUrl: row.pageUrl, poster: row.poster });
+  }
+}
+
+async function searchPikaHdFallback(baseUrl, query, seenUrls, items, probes) {
+  const sources = [
+    'https://pikahd.co/post-sitemap.xml',
+    'https://pikahd.co/sitemap_index.xml',
+    'https://new.pikahd.co/sitemap_index.xml',
+  ];
+  const scored = [];
+  for (const target of sources) {
+    if (scored.length >= 30) break;
+    try {
+      const { html, reason } = await withTimeout(
+        fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
+        6000,
+        'pikahd-fallback-timeout'
+      );
+      if (!html) {
+        probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html', fallback: 'pikahd' });
+        continue;
+      }
+      const locs = new Set();
+      for (const m of html.match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
+        const u = m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim();
+        if (u) locs.add(u);
+      }
+      const childSitemaps = [];
+      let matched = 0;
+      const considerLoc = (rawLoc, sourceBase) => {
+        const abs = absoluteUrl(sourceBase, rawLoc);
+        if (!abs || seenUrls.has(abs)) return;
+        if (/sitemap.*\.xml$/i.test(abs)) {
+          if (/post/i.test(abs) && childSitemaps.length < 3) childSitemaps.push(abs);
+          return;
+        }
+        let pathname = '';
+        try { pathname = new URL(abs).pathname; } catch (_) { return; }
+        if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) return;
+        const title = titleFromSlug(abs);
+        if (!matchesQuery(title, abs, query, { strict: false })) return;
+        const stats = tokenMatchStats(title, abs, query);
+        seenUrls.add(abs);
+        scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
+        matched += 1;
+      };
+      for (const rawLoc of locs) considerLoc(rawLoc, target);
+      probes.push({ target, htmlLen: html.length, matched, fallback: 'pikahd' });
+      if (scored.length < 8) {
+        for (const child of childSitemaps) {
+          try {
+            const { html: cHtml } = await withTimeout(
+              fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
+              5000,
+              'pikahd-child-timeout'
+            );
+            for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
+              considerLoc(m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim(), child);
+            }
+          } catch (_) {}
+        }
+      }
+      if (scored.length >= 12) break;
+    } catch (err) {
+      probes.push({ target, error: err.message, fallback: 'pikahd' });
     }
   }
   scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
@@ -836,11 +909,18 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     }
   }
 
+  if (query && items.length === 0 && _depth === 0 && site.id === 'pikahd') {
+    for (const baseUrl of bases.slice(0, 2)) {
+      await searchPikaHdFallback(baseUrl, query, seenUrls, items, probes);
+      if (items.length > 0) break;
+    }
+  }
+
   if (query && items.length === 0 && _depth === 0) {
     await probeDirectSlugs(site, bases, query, seenUrls, items, probes);
   }
 
-  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml) {
+  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd') {
     const recent = await withTimeout(searchSite(site, '', 1), 7000, 'recent-timeout').catch(() => []);
     for (const it of recent) {
       if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query, { strict: false })) {
