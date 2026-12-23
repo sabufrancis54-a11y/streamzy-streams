@@ -630,11 +630,15 @@ async function extractFromImdbId(rawId, type) {
           }
 
           const siteStreams = [];
-          await Promise.allSettled(
+           await Promise.allSettled(
             candidates.slice(0, 2).map(async (match) => {
               const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
               for (const s of streams) {
+                const candidateLabel = s.releaseTitle || match.title || '';
+                if (!titleMatchesTarget(candidateLabel, title)) continue;
+                if (year && /\b(19|20)\d{2}\b/.test(candidateLabel) && !candidateLabel.includes(String(year))) continue;
+
                 siteStreams.push({
                   ...s,
                   sourceSite: getSiteName(site),
@@ -645,6 +649,7 @@ async function extractFromImdbId(rawId, type) {
               }
             })
           );
+
 
           const hasDirect = siteStreams.some((s) => s.url && isPlayableMediaUrl(s.url));
           for (const s of siteStreams) {
