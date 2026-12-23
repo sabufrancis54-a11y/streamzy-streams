@@ -36,7 +36,7 @@ const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer
 const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
 
 const FILE_HOSTS =
-  /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|links\.kmhd\.me/i;
+  /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io|gdlink\.(?:dev|io|pro|xyz)|appdrive\.(?:info|pro|org|pw)|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|(?:get|links)\.kmhd\.(?:eu|me|net)/i;
 
 const STOP_QUERY_TOKENS = new Set([
   'the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'to', 'for', 'with',
@@ -388,7 +388,7 @@ function tokenMatchStats(title, pageUrl, query) {
   const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase();
   const words = new Set(hay.replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean));
   const compactHay = hay.replace(/[^a-z0-9]+/g, '');
-  const hits = qTokens.filter((t) => words.has(t) || compactHay.includes(t)).length;
+  const hits = qTokens.filter((t) => words.has(t) || (t.length >= 5 && compactHay.includes(t))).length;
   return { hits, total: qTokens.length, ratio: hits / qTokens.length };
 }
 
@@ -991,7 +991,10 @@ function collectMediaUrlsFromText(text, baseUrl) {
     raw = raw.replace(/[,;]+$/, '').replace(/\\u002f/gi, '/');
     const abs = absoluteUrl(baseUrl, raw);
     if (!abs || isImageOrProxyUrl(abs)) continue;
-    if (VIDEO_EXT_RE.test(abs) || /workers\.dev|pixeldrain\.(dev|com)\/api\/file|pixeldrain\.(dev|com)\/u\//i.test(abs)) {
+    if (
+      VIDEO_EXT_RE.test(abs) ||
+      /workers\.dev|pixeldrain\.(dev|com)\/api\/file|pixeldrain\.(dev|com)\/u\/|gdlink\.(?:dev|io|pro|xyz)\/file\/|appdrive\.(?:info|pro|org|pw)\/file\//i.test(abs)
+    ) {
       out.add(abs);
     }
   }
@@ -1171,7 +1174,9 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
     await resolveHubCloud(url, found, responseHosts, meta);
   } else if (/(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io/i.test(url)) {
     await resolveGdflix(url, found, responseHosts, meta);
-  } else if (/links\.kmhd\.me/i.test(url)) {
+  } else if (/gdlink\.(?:dev|io|pro|xyz)|appdrive\.(?:info|pro|org|pw)/i.test(url)) {
+    await resolveGdflix(url, found, responseHosts, meta);
+  } else if (/(?:get|links)\.kmhd\.(?:eu|me|net)/i.test(url)) {
     try {
       const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
       if (!isBlockedUrl(finalUrl)) {
@@ -1182,14 +1187,14 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
         const nested = [];
         $('a[href], iframe[src]').each((_, el) => {
           const href = $(el).attr('href') || $(el).attr('src') || '';
-          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|pixeldrain|workers\.dev|gofile|drive\.google/i.test(href)) {
+          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\.|pixeldrain|workers\.dev|gofile|drive\.google/i.test(href)) {
             const abs = absoluteUrl(finalUrl, href);
             if (abs && !isImageOrProxyUrl(abs)) nested.push(abs);
           }
         });
         for (const n of nested.slice(0, 8)) {
           if (/hubcloud\./i.test(n)) await resolveHubCloud(n, found, responseHosts, meta);
-          else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(n)) await resolveGdflix(n, found, responseHosts, meta);
+          else if (/(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\./i.test(n)) await resolveGdflix(n, found, responseHosts, meta);
           else if (VIDEO_EXT_RE.test(n) || /pixeldrain.*\/api\/file/i.test(n)) addDirect(found, n, { ...meta, host: parseHost(n) });
           else addExternal(found, n, meta);
         }
@@ -1208,14 +1213,14 @@ async function resolveDownload(url, found, responseHosts, meta = {}) {
         const hc = [];
         $('a[href]').each((_, el) => {
           const href = $(el).attr('href') || '';
-          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|pixeldrain|links\.kmhd\.me/i.test(href)) {
+          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\.|pixeldrain|(?:get|links)\.kmhd\./i.test(href)) {
             const abs = absoluteUrl(finalUrl, href);
             if (abs && !isImageOrProxyUrl(abs)) hc.push(abs);
           }
         });
         for (const h of hc.slice(0, 8)) {
           if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
-          else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
+          else if (/(?:[a-z0-9-]+\.)?gdflix\.|gdlink\.|appdrive\./i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
           else addDirect(found, h, { ...meta, host: parseHost(h) });
         }
       }
@@ -1308,6 +1313,17 @@ async function extractStreams(pageUrl, site) {
     for (const u of ld.urls) {
       if (FILE_HOSTS.test(u) || VIDEO_EXT_RE.test(u)) {
         candidates.push({ href: u, meta: buildMeta(u, '', pageTitle) });
+      }
+    }
+
+    // Queue hoster/locker URLs present anywhere in raw/hydrated HTML (including SvelteKit shells)
+    const rawHostMatches = String(html || '').match(/https?:\/\/[^\s"'<>\\)]+/gi) || [];
+    for (let raw of rawHostMatches) {
+      raw = raw.replace(/[,;]+$/, '').replace(/\\u002f/gi, '/');
+      const abs = absoluteUrl(finalUrl, raw);
+      if (!abs || isImageOrProxyUrl(abs)) continue;
+      if (FILE_HOSTS.test(abs) && !/\/sliderr\//i.test(abs)) {
+        candidates.push({ href: abs, meta: buildMeta(abs, '', pageTitle) });
       }
     }
 
