@@ -5,6 +5,7 @@ const https = require('https');
 const axios = require('axios');
 const cheerio = require('cheerio');
 const resolver = require('./resolver');
+const SearchEngine = require('./search-engine');
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -459,30 +460,24 @@ function parseReleaseMeta(raw) {
 }
 
 function coreTokens(query) {
-  return String(query || '')
-    .toLowerCase()
-    .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .split(' ')
-    .filter((t) => t.length >= 2 && !STOP_QUERY_TOKENS.has(t));
+  return SearchEngine.tokens(query);
 }
 
 function tokenMatchStats(title, pageUrl, query) {
-  const qTokens = coreTokens(query);
-  if (!qTokens.length) return { hits: 0, total: 0, ratio: 1 };
-  const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase();
-  const words = new Set(hay.replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean));
-  const compactHay = hay.replace(/[^a-z0-9]+/g, '');
-  const hits = qTokens.filter((t) => words.has(t) || (t.length >= 5 && compactHay.includes(t))).length;
-  return { hits, total: qTokens.length, ratio: hits / qTokens.length };
+  const result = SearchEngine.titleMatch({ title, pageUrl }, query);
+  return {
+    hits: result.hits,
+    total: result.total,
+    ratio: result.coverage,
+    score: result.score,
+    matched: result.matched,
+  };
 }
 
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
-  const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
-  if (total === 0) return true;
-  if (strict || total === 2) return hits === total;
-  if (total === 1) return hits >= 1;
-  return hits >= 2 && ratio >= 0.5;
+  const result = SearchEngine.titleMatch({ title, pageUrl }, query);
+  if (!strict) return result.matched;
+  return result.matched && result.coverage === 1 && result.reason === 'title-match';
 }
 
 function withTimeout(promise, ms, label = 'timeout') {
@@ -932,124 +927,122 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
       if (_depth === 0) candidateUrls.push(`${baseUrl}/page/2/`);
     }
 
-    let consecutiveEmpty = 0;
-    let consecutiveSoft200 = 0;
-
-    for (const target of candidateUrls.slice(0, effectiveQuery ? 6 : 3)) {
+    const searchPathCap = Math.max(3, Number(process.env.SEARCH_PATH_CAP) || 8);
+    // Fetch several query variants concurrently, then parse in request order.
+    // This broadens coverage without making every request wait behind a slow mirror.
+    const selectedTargets = candidateUrls.slice(0, effectiveQuery ? searchPathCap : 3);
+    const fetchedPages = new Array(selectedTargets.length);
+    const rendererSlots = Math.max(0, MAX_SEARCH_RENDERER_CALLS - rendererCalls);
+    await runPool(selectedTargets.map((target, index) => ({ target, index })), 4, async ({ target, index }) => {
       if (searchTimedOut()) {
-        probes.push({ target, skipped: 'search-budget-exceeded' });
-        break;
+        fetchedPages[index] = { target, skipped: 'search-budget-exceeded' };
+        return;
       }
       const isJsonFeed = target.includes('alt=json');
-      const allowRenderer = !isJsonFeed && rendererCalls < MAX_SEARCH_RENDERER_CALLS;
+      const allowRenderer = !isJsonFeed && index < rendererSlots;
       try {
-        const { html, reason, rendererUsed } = await withTimeout(
+        const response = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: true, allowRenderer }),
           4500,
           'search-timeout'
         );
-        if (rendererUsed) rendererCalls += 1;
-
-        if (!html) {
-          consecutiveEmpty += 1;
-          probes.push({ target, htmlLen: 0, reason, rendererUsed, skipped: 'empty-html' });
-          if (consecutiveEmpty >= 3) break;
-          continue;
-        }
-
-        hadAnySearchHtml = true;
-
-        if (isJsonFeed) {
-          const before = items.length;
-          const okFeed = extractBloggerFeedEntries(html, target, seenUrls, effectiveQuery, false, items);
-          const feedCount = okFeed ? items.length - before : 0;
-          if (feedCount > 0) feedHadEntries = true;
-          probes.push({ target, htmlLen: html.length, reason, rendererUsed, rawCards: feedCount, feed: true });
-          if (feedCount > 0 && effectiveQuery) break;
-          continue;
-        }
-
-        if (site.id === 'movienation' && feedHadEntries && items.length === 0) {
-          probes.push({ target, htmlLen: html.length, reason, rendererUsed: false, skipped: 'feed-already-checked' });
-          continue;
-        }
-
-        const $ = cheerio.load(String(html));
-        const rawCards = [];
-        extractCandidateCards($, target, new Set(), '', false, rawCards);
-
-        const overlap =
-          effectiveQuery && homeSigs.size > 0 && rawCards.length > 0
-            ? rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length
-            : 0;
-        const anyQueryHit = effectiveQuery
-          ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, effectiveQuery, { strict: false }))
-          : true;
-        const explicitNoResults = Boolean(effectiveQuery) && hasExplicitNoResultsMarker($, html);
-        const highOverlap =
-          Boolean(effectiveQuery) &&
-          rawCards.length >= 6 &&
-          overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
-        const isSoft200Fallback =
-          Boolean(effectiveQuery) &&
-          !anyQueryHit &&
-          (rawCards.length === 0 || (explicitNoResults && highOverlap));
-
-        probes.push({
-          target,
-          htmlLen: html.length,
-          reason,
-          rendererUsed,
-          rawCards: rawCards.length,
-          overlap,
-          anyQueryHit,
-          explicitNoResults,
-          skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
-        });
-
-        if (isSoft200Fallback) {
-          consecutiveSoft200 += 1;
-          if (consecutiveSoft200 >= 3) break;
-          continue;
-        }
-        consecutiveSoft200 = 0;
-
-        if (rawCards.length === 0) {
-          consecutiveEmpty += 1;
-          if (consecutiveEmpty >= 3) break;
-          continue;
-        }
-        consecutiveEmpty = 0;
-
-        const before = items.length;
-        extractCandidateCards($, target, seenUrls, effectiveQuery, false, items);
-        if (items.length === before && effectiveQuery && rawCards.length > 0 && !explicitNoResults) {
-          const qNorm = String(effectiveQuery).toLowerCase().replace(/[^a-z0-9]+/g, '');
-          const loose = rawCards.filter((c) => {
-            const hay = `${c.title} ${c.pageUrl}`.toLowerCase().replace(/[^a-z0-9]+/g, '');
-            return qNorm.length >= 3 && hay.includes(qNorm);
-          });
-          for (const c of loose.slice(0, 12)) {
-            if (seenUrls.has(c.pageUrl)) continue;
-            let isHome = /^home$/i.test(String(c.title || '').trim());
-            try {
-              const p = new URL(c.pageUrl).pathname.replace(/\/+$/, '');
-              if (p === '' || p === '/index.html') isHome = true;
-            } catch (_) {}
-            if (isHome) continue;
-            seenUrls.add(c.pageUrl);
-            items.push(c);
-          }
-        }
-        if (items.length > before && effectiveQuery) break;
+        fetchedPages[index] = { target, isJsonFeed, ...response };
       } catch (err) {
-        consecutiveEmpty += 1;
-        probes.push({ target, error: err.message });
-        if (consecutiveEmpty >= 3) break;
+        fetchedPages[index] = { target, error: err.message };
+      }
+    });
+
+    for (const page of fetchedPages) {
+      if (!page) continue;
+      const { target, html, reason, rendererUsed, isJsonFeed, error, skipped } = page;
+      if (skipped) {
+        probes.push({ target, skipped });
+        continue;
+      }
+      if (error) {
+        probes.push({ target, error });
+        continue;
+      }
+      if (rendererUsed) rendererCalls += 1;
+
+      if (!html) {
+        probes.push({ target, htmlLen: 0, reason, rendererUsed, skipped: 'empty-html' });
+        continue;
+      }
+
+      hadAnySearchHtml = true;
+
+      if (isJsonFeed) {
+        const before = items.length;
+        const okFeed = extractBloggerFeedEntries(html, target, seenUrls, effectiveQuery, false, items);
+        const feedCount = okFeed ? items.length - before : 0;
+        if (feedCount > 0) feedHadEntries = true;
+        probes.push({ target, htmlLen: html.length, reason, rendererUsed, rawCards: feedCount, feed: true });
+        continue;
+      }
+
+      if (site.id === 'movienation' && feedHadEntries && items.length === 0) {
+        probes.push({ target, htmlLen: html.length, reason, rendererUsed: false, skipped: 'feed-already-checked' });
+        continue;
+      }
+
+      const $ = cheerio.load(String(html));
+      const rawCards = [];
+      extractCandidateCards($, target, new Set(), '', false, rawCards);
+
+      const overlap =
+        effectiveQuery && homeSigs.size > 0 && rawCards.length > 0
+          ? rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length
+          : 0;
+      const anyQueryHit = effectiveQuery
+        ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, effectiveQuery, { strict: false }))
+        : true;
+      const explicitNoResults = Boolean(effectiveQuery) && hasExplicitNoResultsMarker($, html);
+      const highOverlap =
+        Boolean(effectiveQuery) &&
+        rawCards.length >= 6 &&
+        overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
+      const isSoft200Fallback =
+        Boolean(effectiveQuery) &&
+        !anyQueryHit &&
+        (rawCards.length === 0 || (explicitNoResults && highOverlap));
+
+      probes.push({
+        target,
+        htmlLen: html.length,
+        reason,
+        rendererUsed,
+        rawCards: rawCards.length,
+        overlap,
+        anyQueryHit,
+        explicitNoResults,
+        skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
+      });
+
+      if (isSoft200Fallback || rawCards.length === 0) continue;
+
+      const before = items.length;
+      extractCandidateCards($, target, seenUrls, effectiveQuery, false, items);
+      if (items.length === before && effectiveQuery && rawCards.length > 0 && !explicitNoResults) {
+        const qNorm = SearchEngine.compactTitle(effectiveQuery);
+        const loose = rawCards.filter((c) => {
+          const hay = SearchEngine.compactTitle(`${c.title} ${c.pageUrl}`);
+          return qNorm.length >= 3 && hay.includes(qNorm);
+        });
+        for (const c of loose.slice(0, 12)) {
+          if (seenUrls.has(c.pageUrl)) continue;
+          let isHome = /^home$/i.test(String(c.title || '').trim());
+          try {
+            const p = new URL(c.pageUrl).pathname.replace(/\/+$/, '');
+            if (p === '' || p === '/index.html') isHome = true;
+          } catch (_) {}
+          if (isHome) continue;
+          seenUrls.add(c.pageUrl);
+          items.push(c);
+        }
       }
     }
 
-    if (items.length > 0 && effectiveQuery) break;
   }
 
   if (effectiveQuery && items.length === 0 && _depth === 0 && !searchTimedOut()) {
