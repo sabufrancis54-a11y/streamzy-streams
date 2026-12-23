@@ -397,6 +397,19 @@ function extractBloggerFeedEntries(rawText, target, seenUrls, query, strictMatch
       if (!pageUrl || seenUrls.has(pageUrl)) continue;
       const title = cleanTitle(rawTitle, pageUrl);
       if (JUNK_TITLE_RE.test(title)) continue;
+
+      const isRootOrHome =
+        /^home$/i.test(title.trim()) ||
+        (() => {
+          try {
+            const p = new URL(pageUrl).pathname.replace(/\/+$/, '');
+            return p === '' || p === '/index.html';
+          } catch (_) {
+            return false;
+          }
+        })();
+      if (query && isRootOrHome) continue;
+
       if (query && !isQueryFeed) {
         if (!matchesQuery(title, pageUrl, query, { strict: strictMatch })) continue;
       } else if (query && qTokens.length > 0) {
@@ -433,6 +446,17 @@ function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
       '';
     const title = cleanTitle(rawTitle, pageUrl);
     if (!title || title.length < 2) return;
+    const isRootOrHome =
+      /^home$/i.test(title.trim()) ||
+      (() => {
+        try {
+          const p = new URL(pageUrl).pathname.replace(/\/+$/, '');
+          return p === '' || p === '/index.html';
+        } catch (_) {
+          return false;
+        }
+      })();
+    if (query && isRootOrHome) return;
     if (query && !matchesQuery(title, pageUrl, query, { strict: strictMatch })) return;
     const poster = extractPosterFromEl($, $el.parent().length ? $el.parent() : el, target);
     seenUrls.add(pageUrl);
@@ -782,10 +806,15 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
             return qNorm.length >= 3 && hay.includes(qNorm);
           });
           for (const c of loose.slice(0, 12)) {
-            if (!seenUrls.has(c.pageUrl)) {
-              seenUrls.add(c.pageUrl);
-              items.push(c);
-            }
+            if (seenUrls.has(c.pageUrl)) continue;
+            let isHome = /^home$/i.test(String(c.title || '').trim());
+            try {
+              const p = new URL(c.pageUrl).pathname.replace(/\/+$/, '');
+              if (p === '' || p === '/index.html') isHome = true;
+            } catch (_) {}
+            if (isHome) continue;
+            seenUrls.add(c.pageUrl);
+            items.push(c);
           }
         }
         if (items.length > before && query) break;
