@@ -50,7 +50,7 @@ module.exports = [
     id: 'pikahd',
     name: 'PikaHD',
     types: ['anime'],
-    skipInSearch: true,
+    skipInSearch: false,
     seeds: ['https://new.pikahd.co', 'https://pikahd.co'],
     searchPaths: ['/?s={q}'],
     embedHosts: SHARED_EMBED_HOSTS,

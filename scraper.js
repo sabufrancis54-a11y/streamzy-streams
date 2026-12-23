@@ -1,3 +1,4 @@
+// scraper.js
 'use strict';
 
 const axios = require('axios');
@@ -5,11 +6,10 @@ const cheerio = require('cheerio');
 const resolver = require('./resolver');
 
 const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const http = axios.create({
-  timeout: 9000,
+  timeout: 7000,
   maxRedirects: 8,
   validateStatus: (s) => s >= 200 && s < 400,
   headers: {
@@ -21,18 +21,30 @@ const http = axios.create({
 
 const VIDEO_EXT_RE = /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)(\?|#|$)/i;
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|avif|bmp|ico|svg)(\?|#|$)/i;
+const IMAGE_PROXY_RE =
+  /blogger_img_proxy|googleusercontent\.com\/.*(?:=w\d+|=h\d+|=s\d+|-p-k-no-nu)|\/_?img\b|\/thumb(?:nail)?s?\b|[?&](?:w|h|sz|crop)=/i;
+
 const BLOCKED_URL_RE =
   /(?:^|\.|\/)(?:t\.me|telegram\.me|telegram\.dog|whatsapp\.com|api\.whatsapp\.com|chat\.whatsapp\.com|facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|youtu\.be|reddit\.com|discord\.gg|pinterest\.com|wa\.me)(?:\/|$|\?)|^(?:tg|whatsapp|intent|mailto|javascript):/i;
 const BAD_POSTER_RE = /(logo|icon|favicon|sprite|avatar|placeholder|blank|spacer|popcorn|banner[-_]?ad|\.svg(\?|$))/i;
 const JUNK_TITLE_RE = /^(download|watch|stream|get link|mirror|links?|click here|next|prev|page \d+|untitled)$/i;
 
 const FILE_HOSTS =
-  /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|gdflix|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|links\.kmhd\.me/i;
+  /hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)|(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io|vikingfile|dotflix|gofile|drive\.google|drive\.usercontent|drive\.googleusercontent|pixeldrain|streamtape|dood|filemoon|mega\.nz|mediafire|1fichier|streamlare|mp4upload|instadl|gamerxyt\.com|workers\.dev|r2\.dev|kmhd\.net|links\.kmhd\.me/i;
+
+const STOP_QUERY_TOKENS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'to', 'for', 'with',
+  'dual', 'audio', 'org', 'hindi', 'tamil', 'malayalam', 'telugu', 'kannada', 'english',
+  'web', 'dl', 'webdl', 'webrip', 'hdrip', 'bluray', 'bdrip', 'brrip', 'dvdrip',
+  '4k', '2160p', '1080p', '720p', '480p', 'hevc', 'x265', 'x264', 'esub', 'movie',
+]);
 
 const _searchCache = new Map();
 const _streamCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
+const SEARCH_EMPTY_TTL = 20 * 1000;
 const STREAM_TTL = 12 * 60 * 1000;
+const STREAM_EMPTY_TTL = 30 * 1000;
 
 function clearCache() {
   _searchCache.clear();
@@ -42,6 +54,30 @@ function clearCache() {
 function isBlockedUrl(u) {
   if (!u || typeof u !== 'string') return true;
   return BLOCKED_URL_RE.test(u.trim());
+}
+
+function isImageOrProxyUrl(u) {
+  if (!u || typeof u !== 'string') return true;
+  const trimmed = u.trim();
+  if (IMAGE_EXT_RE.test(trimmed) || IMAGE_PROXY_RE.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const isMediaHost =
+      VIDEO_EXT_RE.test(parsed.pathname) ||
+      /pixeldrain\.(dev|com)\/api\/file|workers\.dev|r2\.dev/i.test(trimmed);
+    if ((host === 'lh3.googleusercontent.com' || host.endsWith('.googleusercontent.com')) && !isMediaHost) {
+      return true;
+    }
+  } catch (_) {
+    return true;
+  }
+  return false;
+}
+
+function safeDecode(str) {
+  try { return decodeURIComponent(String(str || '')); }
+  catch (_) { return String(str || ''); }
 }
 
 function absoluteUrl(base, href) {
@@ -64,18 +100,21 @@ function parseHost(u) {
 function titleFromSlug(pageUrl) {
   try {
     const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
-    return decodeURIComponent(seg)
-      .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
-      .replace(/[-_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim() || 'Untitled';
+    return (
+      safeDecode(seg)
+        .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
+        .replace(/[-_]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim() || 'Untitled'
+    );
   } catch (_) {
     return 'Untitled';
   }
 }
 
 function cleanTitle(rawTitle, pageUrl = '') {
-  const cleaned = String(rawTitle || '')
+  const decoded = safeDecode(rawTitle);
+  const cleaned = decoded
     .replace(/\s+/g, ' ')
     .replace(/^(?:[»«›‹•\-–—:|]+\s*|(?:download|watch\s+online|stream)\s*[-–—:|]?\s*)/i, '')
     .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
@@ -86,21 +125,32 @@ function cleanTitle(rawTitle, pageUrl = '') {
   return cleaned;
 }
 
-async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
-  if (!url || isBlockedUrl(url)) return { html: '', finalUrl: url };
+async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = true } = {}) {
+  if (!url || isBlockedUrl(url)) {
+    return { html: '', finalUrl: url, reason: 'blocked-or-empty-url', rendererUsed: false };
+  }
 
-  try {
-    const res = await http.get(url);
-    const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
-    const finalUrl = res.request?.res?.responseUrl || url;
-    if (
-      !isBlockedUrl(finalUrl) &&
-      html.length > 40 &&
-      !/cf-browser-verification|just a moment|checking your browser/i.test(html)
-    ) {
-      return { html, finalUrl };
+  let lastReason = 'request-failed';
+  for (let attempt = 0; attempt < 1; attempt += 1) {
+    try {
+      const res = await http.get(url);
+      const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+      const finalUrl = res.request?.res?.responseUrl || url;
+      const isCfError =
+        /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(html);
+      if (!isBlockedUrl(finalUrl) && html.length > 20 && !isCfError) {
+        return { html, finalUrl, reason: 'ok', rendererUsed: false };
+      }
+      lastReason = isCfError ? 'cf-challenge-or-5xx' : `short-html-${html.length}`;
+    } catch (err) {
+      lastReason = err.message || 'http-error';
     }
-  } catch (_) {}
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
+  }
+
+  if (!allowRenderer) {
+    return { html: '', finalUrl: url, reason: `${lastReason}-renderer-skipped`, rendererUsed: false };
+  }
 
   const browserlessToken = process.env.BROWSERLESS_TOKEN;
   if (browserlessToken) {
@@ -109,10 +159,10 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
       const r = await axios.post(
         `${base}/content?token=${encodeURIComponent(browserlessToken)}`,
         { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 18000 } },
-        { timeout: 22000 }
+        { timeout: 20000 }
       );
       const html = String(r.data || '');
-      if (html) return { html, finalUrl: url };
+      if (html) return { html, finalUrl: url, reason: 'browserless-ok', rendererUsed: true };
     } catch (_) {}
   }
 
@@ -121,35 +171,41 @@ async function fetchHtmlWithFallback(url, { renderJs = false } = {}) {
     try {
       const r = await axios.get('https://app.scrapingbee.com/api/v1/', {
         params: { api_key: beeKey, url, render_js: renderJs ? 'true' : 'false' },
-        timeout: 22000,
+        timeout: 25000,
       });
       const html = String(r.data || '');
-      if (html) return { html, finalUrl: url };
+      if (html) return { html, finalUrl: url, reason: 'scrapingbee-ok', rendererUsed: true };
     } catch (_) {}
   }
 
-  return { html: '', finalUrl: url };
+  return { html: '', finalUrl: url, reason: lastReason, rendererUsed: false };
 }
 
 function extractPosterFromEl($, el, baseUrl) {
   const $el = $(el);
   const candidates = [];
+
   const pushCandidate = (raw) => {
     if (!raw || typeof raw !== 'string') return;
     let u = raw.trim();
     if (u.includes(',')) u = u.split(',')[0].trim().split(/\s+/)[0];
-    const bgMatch = u.match(/url\(["']?([^"')]+)["']?\)/i);
+    const bgMatch = u.match(/background(?:-image)?\s*:\s*url\(["']?([^"')]+)["']?\)/i);
     if (bgMatch) u = bgMatch[1];
-    if (!u || u.startsWith('data:')) return;
+    if (!u || u.startsWith('data:') || (u.includes(':') && !/^https?:/i.test(u) && !u.startsWith('//'))) return;
     const abs = absoluteUrl(baseUrl, u);
-    if (abs && !BAD_POSTER_RE.test(abs)) candidates.push(abs);
+    if (!abs || BAD_POSTER_RE.test(abs)) return;
+    candidates.push(abs);
   };
+
   $el.find('img').each((_, img) => {
+    const $img = $(img);
     for (const attr of ['data-src', 'data-lazy-src', 'data-original', 'data-srcset', 'srcset', 'src']) {
-      pushCandidate($(img).attr(attr));
+      pushCandidate($img.attr(attr));
     }
   });
+
   for (const attr of ['data-bg', 'data-background', 'style']) pushCandidate($el.attr(attr));
+  $el.find('[style*="background"]').each((_, node) => pushCandidate($(node).attr('style')));
   return candidates[0] || '';
 }
 
@@ -171,51 +227,56 @@ function parseSizeBytes(text) {
 
 function parseQuality(text) {
   const t = String(text || '');
-  if (/4K|2160P|UHD/i.test(t)) return '4K';
-  if (/1440P|2K/i.test(t)) return '1440p';
-  if (/1080P|FHD/i.test(t)) return '1080p';
-  if (/720P|HD/i.test(t)) return '720p';
-  if (/480P/i.test(t)) return '480p';
-  if (/360P/i.test(t)) return '360p';
+  if (/\b(?:4K|2160P|UHD)\b/i.test(t)) return '4K';
+  if (/\b(?:1440P|2K)\b/i.test(t)) return '1440p';
+  if (/\b(?:1080P|FHD)\b/i.test(t)) return '1080p';
+  if (/\b720P\b/i.test(t)) return '720p';
+  if (/\b480P\b/i.test(t)) return '480p';
+  if (/\b360P\b/i.test(t)) return '360p';
+  if (/\bHD\b/i.test(t)) return '720p';
   return 'AUTO';
 }
 
 function parseReleaseMeta(raw) {
   const text = String(raw || '').replace(/\s+/g, ' ').trim();
   const quality = parseQuality(text);
+
   const sourceTag = /TRUE\s*WEB-?DL/i.test(text) ? 'TRUE WEB-DL'
     : /WEB-?DL/i.test(text) ? 'WEB-DL'
     : /WEBRip/i.test(text) ? 'WEBRip'
     : /HQ\s*HDRip/i.test(text) ? 'HQ HDRip'
     : /HDRip/i.test(text) ? 'HDRip'
     : /BluRay|BD-?Rip|BR-?Rip/i.test(text) ? 'BluRay' : '';
+
   const hdrTag = /DOLBY\s*VISION|\bDV\b/i.test(text) ? 'DV'
     : /HDR10\+?/i.test(text) ? 'HDR10'
     : /4K\s*SDR|\bSDR\b/i.test(text) ? 'SDR' : '';
+
   const codecTag = /HEVC|x265/i.test(text) ? 'HEVC'
     : /AV1/i.test(text) ? 'AV1'
     : /AVC|x264/i.test(text) ? 'AVC' : '';
-  const cbfcMatch = text.match(/\bCBFC\s*(?:[-–:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
+
+  const cbfcMatch = text.match(/\bCBFC\s*(?:[-–—:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
+
   const audioParts = [];
   if (/DD\+\s*5\.1|DD\+5\.1/i.test(text)) audioParts.push('DD+ 5.1');
   if (/DD\s*5\.1|TrueHD\s*5\.1/i.test(text)) audioParts.push('DD 5.1');
   if (/ATMOS/i.test(text)) audioParts.push('ATMOS');
   if (/AAC\s*2\.0|\bAAC\b/i.test(text)) audioParts.push('AAC');
+  const audioTag = audioParts.join(' + ');
+
   const langBracket = (text.match(/\[([^\]]+)\]/) || [])[1] || '';
-  const langs = langBracket ? langBracket.replace(/\s*\+\s*/g, ' / ').trim()
+  const langs = langBracket
+    ? langBracket.replace(/\s*\+\s*/g, ' / ').trim()
     : /malayalam/i.test(text) ? 'Malayalam'
     : /tamil/i.test(text) ? 'Tamil'
     : /hindi/i.test(text) ? 'Hindi' : '';
+
+  const multiLang = /MULTI\s*LANG/i.test(text) || (langs.includes('/') && langs.split('/').length >= 2);
+
   return {
-    quality,
-    sourceTag,
-    hdrTag,
-    codecTag,
-    cbfc,
-    audioTag: audioParts.join(' + '),
-    langs,
-    multiLang: /MULTI\s*LANG/i.test(text) || (langs.includes('/') && langs.split('/').length >= 2),
+    quality, sourceTag, hdrTag, codecTag, cbfc, audioTag, langs, multiLang,
     hasEsub: /\bESub\b/i.test(text),
     untouched: /\bUNTOUCHED\b/i.test(text),
     size: parseSizeLabel(text),
@@ -223,20 +284,98 @@ function parseReleaseMeta(raw) {
   };
 }
 
-function extractBloggerEntries(rawText, target, seenUrls, items) {
+function coreTokens(query) {
+  return String(query || '')
+    .toLowerCase()
+    .replace(/\b(19|20)\d{2}\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(' ')
+    .filter((t) => t.length >= 2 && !STOP_QUERY_TOKENS.has(t));
+}
+
+function tokenMatchStats(title, pageUrl, query) {
+  const qTokens = coreTokens(query);
+  if (!qTokens.length) return { hits: 0, total: 0, ratio: 1 };
+  const hay = `${safeDecode(title)} ${safeDecode(pageUrl)}`.toLowerCase();
+  const words = new Set(hay.replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean));
+  const compactHay = hay.replace(/[^a-z0-9]+/g, '');
+  const hits = qTokens.filter((t) => words.has(t) || compactHay.includes(t)).length;
+  return { hits, total: qTokens.length, ratio: hits / qTokens.length };
+}
+
+function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
+  const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
+  if (total === 0) return true;
+  if (strict) return hits === total;
+  if (total === 1) return hits >= 1;
+  if (total === 2) return hits === 2;
+  return ratio >= 0.5 && hits >= 1;
+}
+
+function withTimeout(promise, ms, label = 'timeout') {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label)), ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function buildQueryVariants(query) {
+  const raw = String(query || '').trim();
+  if (!raw) return [''];
+  const variants = [raw];
+  const tokens = coreTokens(raw);
+  if (tokens.length) {
+    const core = tokens.join(' ');
+    if (!variants.includes(core)) variants.push(core);
+    const joined = tokens.join('');
+    if (joined.length >= 3 && !variants.includes(joined)) variants.push(joined);
+    const longest = tokens.slice().sort((a, b) => b.length - a.length)[0];
+    if (longest && longest.length >= 4 && !variants.includes(longest)) variants.push(longest);
+  }
+  return variants.slice(0, 3);
+}
+
+const NO_RESULTS_MARKER_RE =
+  /(?:no\s+results?(?:\s+found)?|nothing\s+found|sorry,?\s*no\s+(?:posts?|movies?|items?)|search\s+returned\s+0|0\s+results?)/i;
+
+function hasExplicitNoResultsMarker($, html) {
+  const bodyText = ($('body').text() || '').replace(/\s+/g, ' ').trim().slice(0, 8000);
+  if (NO_RESULTS_MARKER_RE.test(bodyText)) return true;
+  const titleText = ($('title').text() || '').replace(/\s+/g, ' ').trim();
+  return /not\s+found|404/i.test(titleText) && String(html || '').length < 25000;
+}
+
+const _homeSigCache = new Map();
+const HOME_SIG_TTL = 15 * 60 * 1000;
+
+function extractBloggerFeedEntries(rawText, target, seenUrls, query, strictMatch, items) {
   const trimmed = String(rawText || '').trim();
   if (!trimmed.startsWith('{')) return false;
   try {
     const json = JSON.parse(trimmed);
     const entries = json?.feed?.entry;
     if (!Array.isArray(entries)) return false;
+
+    const qTokens = coreTokens(query);
+    const isQueryFeed = /[?&]q=[^&]+/i.test(String(target || ''));
+
     for (const entry of entries) {
+      const titleObj = entry?.title;
+      const rawTitle = (typeof titleObj === 'string' ? titleObj : titleObj?.$t) || titleObj?.value || '';
       const links = Array.isArray(entry?.link) ? entry.link : [];
       const alt = links.find((l) => l?.rel === 'alternate' && l?.href) || links.find((l) => l?.href);
       const pageUrl = absoluteUrl(target, alt?.href || '');
       if (!pageUrl || seenUrls.has(pageUrl)) continue;
-      const rawTitle = typeof entry?.title === 'string' ? entry.title : entry?.title?.$t || '';
+
       const title = cleanTitle(rawTitle, pageUrl);
+      if (JUNK_TITLE_RE.test(title)) continue;
+
+      if (query && !isQueryFeed) {
+        if (!matchesQuery(title, pageUrl, query, { strict: strictMatch })) continue;
+      } else if (query && qTokens.length > 0) {
+        const stats = tokenMatchStats(title, pageUrl, query);
+        if (stats.total >= 2 && stats.hits === 0) continue;
+      }
+
       const posterRaw = entry?.media$thumbnail?.url || '';
       const poster = posterRaw && !BAD_POSTER_RE.test(posterRaw) ? posterRaw : '';
       seenUrls.add(pageUrl);
@@ -248,72 +387,402 @@ function extractBloggerEntries(rawText, target, seenUrls, items) {
   }
 }
 
-async function searchSite(site, query = '') {
-  if (site.skipInSearch && query) return [];
-  const baseUrl = await resolver.resolve(site);
-  const cacheKey = `${site.id}|${baseUrl}|${String(query).toLowerCase()}`;
-  const cached = _searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.t < SEARCH_TTL) return cached.items;
-
-  const candidateUrls = [];
-  if (query) {
-    const q = encodeURIComponent(query);
-    for (const pat of site.searchPaths || ['/?s={q}']) {
-      candidateUrls.push(absoluteUrl(baseUrl, pat.replace('{q}', q)));
+function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
+  const addItem = (el, href, heading) => {
+    const pageUrl = absoluteUrl(target, href);
+    if (!pageUrl || seenUrls.has(pageUrl)) return;
+    let pathname = '';
+    try { pathname = new URL(pageUrl).pathname; } catch (_) { return; }
+    if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) {
+      return;
     }
-  } else {
-    candidateUrls.push(baseUrl);
+    const $el = $(el);
+    const rawTitle =
+      heading ||
+      $el.attr('data-title') ||
+      $el.find('.poster-title').first().text() ||
+      $el.attr('title') ||
+      $el.text() ||
+      '';
+    const title = cleanTitle(rawTitle, pageUrl);
+    if (!title || title.length < 2) return;
+    if (query && !matchesQuery(title, pageUrl, query, { strict: strictMatch })) return;
+    const poster = extractPosterFromEl($, $el.parent().length ? $el.parent() : el, target);
+    seenUrls.add(pageUrl);
+    items.push({ title, pageUrl, poster });
+  };
+
+  $('a.wp-dle-generated-card[href], a[data-title][href]').each((_, el) => {
+    addItem(el, $(el).attr('href'), $(el).attr('data-title') || $(el).find('.poster-title').first().text());
+  });
+  $('a[href*="/movie/"]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    if (/\/movie\/\d+\//i.test(href)) addItem(el, href, $(el).attr('data-title') || $(el).text());
+  });
+  $('a[href*="/page-"]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    if (/\/page-\d+/i.test(href)) addItem(el, href, $(el).attr('data-title') || $(el).text());
+  });
+
+  const cards = $(
+    'article, .post, .blog-post, .date-outer .post, .item, .movie-item, .result-item, .entry, .thumb, .search-result-item, .latest-movies li'
+  ).toArray();
+  for (const el of cards) {
+    const $el = $(el);
+    const anchor = $el.is('a') ? $el : $el.find('h1 a, h2 a, h3 a, .post-title a, .entry-title a, .title a, a[href]').first();
+    if (!anchor.length) continue;
+    const heading =
+      $el.attr('data-title') ||
+      anchor.attr('data-title') ||
+      $el.find('.poster-title, h1, h2, h3, .post-title, .entry-title, .movie-title, .title').first().text() ||
+      anchor.attr('title') ||
+      anchor.text() ||
+      '';
+    addItem(anchor[0], anchor.attr('href'), heading);
+    if (items.length >= 60) break;
+  }
+
+  if (!query && items.length < 20) {
+    $('a[href]').each((_, el) => {
+      const href = $(el).attr('href') || '';
+      if (/\/\d{4}\/\d{2}\/[^"']+\.html$/i.test(href)) {
+        const text = ($(el).attr('title') || $(el).text() || '').replace(/\s+/g, ' ').trim();
+        if (text.length >= 4) addItem(el, href, text);
+        return;
+      }
+      if (!href.startsWith('/')) return;
+      if (/^\/(?:category|tag|page|search|actor|genre|author|feed|katdrama|dmca|privacy|contact)\b/i.test(href)) return;
+      if (!/^\/[a-z0-9]+(?:-[a-z0-9]+){2,}\/?$/i.test(href)) return;
+      const text = ($(el).attr('title') || $(el).text() || '').replace(/\s+/g, ' ').trim();
+      if (text.length >= 8) addItem(el, href, text);
+    });
+  }
+}
+
+async function getHomeSignature(baseUrl) {
+  const cached = _homeSigCache.get(baseUrl);
+  if (cached && Date.now() - cached.t < HOME_SIG_TTL) return cached.sigs;
+  const sigs = new Set();
+  try {
+    const { html } = await withTimeout(
+      fetchHtmlWithFallback(baseUrl, { renderJs: false, allowRenderer: false }),
+      5000,
+      'home-timeout'
+    );
+    if (html) {
+      const $ = cheerio.load(String(html));
+      const tmp = [];
+      extractCandidateCards($, baseUrl, new Set(), '', false, tmp);
+      for (const it of tmp.slice(0, 12)) sigs.add(it.pageUrl);
+    }
+  } catch (_) {}
+  _homeSigCache.set(baseUrl, { t: Date.now(), sigs });
+  return sigs;
+}
+
+function normalizeOrigin(u) {
+  try {
+    const parsed = new URL(String(u || '').trim());
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}`;
+  } catch (_) {
+    return String(u || '').replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function remapHostIfNeeded(absUrl, preferredBaseUrl) {
+  try {
+    const u = new URL(absUrl);
+    const pref = new URL(preferredBaseUrl);
+    if (u.hostname.toLowerCase() === 'katmoviehd.top' && pref.hostname.toLowerCase() === 'new3.katmoviehd.top') {
+      u.hostname = pref.hostname;
+      u.protocol = pref.protocol;
+      return u.toString();
+    }
+  } catch (_) {}
+  return absUrl;
+}
+
+async function searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes) {
+  const sources = ['/post-sitemap.xml', '/sitemap_index.xml', '/feed/'];
+  const scored = [];
+
+  for (const rel of sources) {
+    if (scored.length >= 25) break;
+    const target = absoluteUrl(baseUrl, rel);
+    if (!target) continue;
+    try {
+      const { html, reason } = await withTimeout(
+        fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false }),
+        5000,
+        'kmhd-fallback-timeout'
+      );
+      if (!html) {
+        probes.push({ target, htmlLen: 0, reason, skipped: 'empty-html', fallback: 'katmoviehd' });
+        continue;
+      }
+
+      const locs = new Set();
+      for (const m of html.match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
+        const u = m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim();
+        if (u) locs.add(u);
+      }
+
+      const childSitemaps = [];
+      let matched = 0;
+
+      const considerLoc = (rawLoc, sourceBase) => {
+        const rawAbs = absoluteUrl(sourceBase, rawLoc);
+        if (!rawAbs) return;
+        const abs = remapHostIfNeeded(rawAbs, baseUrl);
+        if (seenUrls.has(abs)) return;
+        if (/sitemap.*\.xml$/i.test(abs)) {
+          if (/post/i.test(abs) && childSitemaps.length < 2) childSitemaps.push(abs);
+          return;
+        }
+        let pathname = '';
+        try { pathname = new URL(abs).pathname; } catch (_) { return; }
+        if (/(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) {
+          return;
+        }
+        const title = titleFromSlug(abs);
+        if (!matchesQuery(title, abs, query, { strict: false })) return;
+        const stats = tokenMatchStats(title, abs, query);
+        seenUrls.add(abs);
+        scored.push({ title, pageUrl: abs, poster: '', hits: stats.hits, ratio: stats.ratio });
+        matched += 1;
+      };
+
+      for (const rawLoc of locs) considerLoc(rawLoc, target);
+      probes.push({ target, htmlLen: html.length, matched, fallback: 'katmoviehd' });
+
+      if (scored.length < 5) {
+        for (const child of childSitemaps) {
+          try {
+            const { html: cHtml } = await withTimeout(
+              fetchHtmlWithFallback(child, { renderJs: false, allowRenderer: false }),
+              4500,
+              'kmhd-child-timeout'
+            );
+            for (const m of (cHtml || '').match(/<loc>\s*([^<]+?)\s*<\/loc>/gi) || []) {
+              considerLoc(m.replace(/^<loc>\s*|\s*<\/loc>$/gi, '').trim(), child);
+            }
+          } catch (_) {}
+        }
+      }
+
+      if (scored.length >= 10) break;
+    } catch (err) {
+      probes.push({ target, error: err.message, fallback: 'katmoviehd' });
+    }
+  }
+
+  scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
+  for (const row of scored.slice(0, 10)) {
+    items.push({ title: row.title, pageUrl: row.pageUrl, poster: row.poster });
+  }
+}
+
+async function searchSiteWithMeta(site, query = '', _depth = 0) {
+  const resolvedBase = await withTimeout(resolver.resolve(site), 7000, 'resolve-timeout').catch(
+    () => (site.seeds && site.seeds[0]) || ''
+  );
+
+  const bases = [];
+  const seenOrigins = new Set();
+  for (const u of [resolvedBase, ...(site.seeds || [])]) {
+    const clean = String(u || '').replace(/\/+$/, '');
+    const originKey = normalizeOrigin(clean);
+    if (!clean || seenOrigins.has(originKey)) continue;
+    seenOrigins.add(originKey);
+    bases.push(clean);
+    if (bases.length >= 2) break;
+  }
+
+  const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
+  const cached = _searchCache.get(cacheKey);
+  if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : SEARCH_EMPTY_TTL)) {
+    return { items: cached.items, debug: { ...(cached.debug || {}), cacheHit: true } };
   }
 
   const items = [];
   const seenUrls = new Set();
+  const basePaths = site.searchPaths || ['/?s={q}'];
+  const paths =
+    site.id === 'katmoviehd'
+      ? [...basePaths, '/?s={q}', '/search/{q}'].filter((p, i, arr) => arr.indexOf(p) === i)
+      : basePaths;
+  const probes = [];
+  let hadAnySearchHtml = false;
+  let rendererCalls = 0;
+  const MAX_SEARCH_RENDERER_CALLS = 1;
+  let feedHadEntries = false;
 
-  for (const target of candidateUrls.filter(Boolean)) {
-    try {
-      const { html } = await fetchHtmlWithFallback(target, { renderJs: site.id === 'katmoviehd' });
-      if (!html) continue;
-
-      if (target.includes('alt=json') && extractBloggerEntries(html, target, seenUrls, items)) {
-        if (items.length > 0 && query) break;
-        continue;
-      }
-
-      const $ = cheerio.load(String(html || ''));
-      $('a[href*="/movie/"], a[href*="/page-"]').each((_, el) => {
-        const href = $(el).attr('href') || '';
-        const pageUrl = absoluteUrl(target, href);
-        if (!pageUrl || seenUrls.has(pageUrl)) return;
-        if (!/\/(?:movie\/\d+|page-\d+)/i.test(pageUrl)) return;
-        const title = cleanTitle($(el).text() || $(el).attr('title') || '', pageUrl);
-        const poster = extractPosterFromEl($, el.parent || el, target);
-        seenUrls.add(pageUrl);
-        items.push({ title, pageUrl, poster });
-      });
-
-      if (items.length < 15) {
-        const cards = $('article, .post, .item, .movie-item, .result-item, .entry, .thumb').toArray();
-        for (const el of cards) {
-          const $el = $(el);
-          const anchor = $el.is('a') ? $el : $el.find('h1 a, h2 a, h3 a, .entry-title a, .post-title a, a[href]').first();
-          if (!anchor.length) continue;
-          const pageUrl = absoluteUrl(target, anchor.attr('href'));
-          if (!pageUrl || seenUrls.has(pageUrl)) continue;
-          const heading = $el.find('h1, h2, h3, .entry-title, .post-title, .title').first().text() || anchor.text();
-          seenUrls.add(pageUrl);
-          items.push({
-            title: cleanTitle(heading, pageUrl),
-            pageUrl,
-            poster: extractPosterFromEl($, el, target),
-          });
-          if (items.length >= 60) break;
+  for (const baseUrl of bases) {
+    const homeSigs = query ? await getHomeSignature(baseUrl) : new Set();
+    const candidateUrls = [];
+    if (query) {
+      const variants = buildQueryVariants(query);
+      for (const v of variants) {
+        const qEncoded = encodeURIComponent(v);
+        const qPlus = qEncoded.replace(/%20/g, '+');
+        for (const pat of paths) {
+          const q = pat.includes('do=search') ? qPlus : qEncoded;
+          const u = absoluteUrl(baseUrl, pat.replace('{q}', q));
+          if (u && !candidateUrls.includes(u)) candidateUrls.push(u);
         }
       }
+    } else {
+      candidateUrls.push(baseUrl);
+      if (_depth === 0) candidateUrls.push(`${baseUrl}/page/2/`);
+    }
 
-      if (items.length >= 12 && query) break;
-    } catch (_) {}
+    let consecutiveEmpty = 0;
+    let consecutiveSoft200 = 0;
+    let stopHost = false;
+
+    for (const target of candidateUrls.slice(0, query ? 3 : 2)) {
+      if (stopHost) break;
+      const isJsonFeed = target.includes('alt=json');
+      const allowRenderer =
+        site.id === 'katmoviehd' &&
+        !isJsonFeed &&
+        rendererCalls < MAX_SEARCH_RENDERER_CALLS;
+      try {
+        const { html, reason, rendererUsed } = await withTimeout(
+          fetchHtmlWithFallback(target, { renderJs: site.id === 'katmoviehd', allowRenderer }),
+          5500,
+          'search-timeout'
+        );
+        if (rendererUsed) rendererCalls += 1;
+
+        if (!html) {
+          consecutiveEmpty += 1;
+          probes.push({ target, htmlLen: 0, reason, rendererUsed, skipped: 'empty-html' });
+          if (consecutiveEmpty >= 2) break;
+          continue;
+        }
+
+        hadAnySearchHtml = true;
+
+        if (isJsonFeed) {
+          const before = items.length;
+          const okFeed = extractBloggerFeedEntries(html, target, seenUrls, query, false, items);
+          const feedCount = okFeed ? items.length - before : 0;
+          if (feedCount > 0) feedHadEntries = true;
+          probes.push({ target, htmlLen: html.length, reason, rendererUsed, rawCards: feedCount, feed: true });
+          if (feedCount > 0 && query) break;
+          continue;
+        }
+
+        if (site.id === 'movienation' && feedHadEntries && items.length === 0) {
+          probes.push({ target, htmlLen: html.length, reason, rendererUsed: false, skipped: 'feed-already-checked' });
+          continue;
+        }
+
+        const $ = cheerio.load(String(html));
+        const rawCards = [];
+        extractCandidateCards($, target, new Set(), '', false, rawCards);
+
+        const overlap =
+          query && homeSigs.size > 0 && rawCards.length > 0
+            ? rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length
+            : 0;
+        const anyQueryHit = query
+          ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, query, { strict: false }))
+          : true;
+
+        const explicitNoResults = Boolean(query) && hasExplicitNoResultsMarker($, html);
+        const highOverlap =
+          Boolean(query) &&
+          rawCards.length >= 6 &&
+          overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
+
+        const isSoft200Fallback =
+          Boolean(query) &&
+          !anyQueryHit &&
+          (rawCards.length === 0 || (explicitNoResults && highOverlap));
+
+        probes.push({
+          target,
+          htmlLen: html.length,
+          reason,
+          rendererUsed,
+          rawCards: rawCards.length,
+          overlap,
+          anyQueryHit,
+          explicitNoResults,
+          skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
+        });
+
+        if (rendererUsed && rawCards.length === 0 && site.id === 'katmoviehd') {
+          stopHost = true;
+          break;
+        }
+
+        if (isSoft200Fallback) {
+          consecutiveSoft200 += 1;
+          if (consecutiveSoft200 >= 2) break;
+          continue;
+        }
+        consecutiveSoft200 = 0;
+
+        if (rawCards.length === 0) {
+          consecutiveEmpty += 1;
+          if (consecutiveEmpty >= 2) break;
+          continue;
+        }
+        consecutiveEmpty = 0;
+
+        const before = items.length;
+        extractCandidateCards($, target, seenUrls, query, false, items);
+        if (items.length === before && query && rawCards.length > 0 && !explicitNoResults) {
+          const qNorm = String(query).toLowerCase().replace(/[^a-z0-9]+/g, '');
+          const loose = rawCards.filter((c) => {
+            const hay = `${c.title} ${c.pageUrl}`.toLowerCase().replace(/[^a-z0-9]+/g, '');
+            return qNorm.length >= 3 && hay.includes(qNorm);
+          });
+          for (const c of loose.slice(0, 8)) {
+            if (!seenUrls.has(c.pageUrl)) {
+              seenUrls.add(c.pageUrl);
+              items.push(c);
+            }
+          }
+        }
+        if (items.length > before && query) break;
+      } catch (err) {
+        consecutiveEmpty += 1;
+        probes.push({ target, error: err.message });
+        if (consecutiveEmpty >= 2) break;
+      }
+    }
+
+    if (items.length > 0 && query) break;
   }
 
-  _searchCache.set(cacheKey, { t: Date.now(), items });
+  if (query && items.length === 0 && site.id === 'katmoviehd' && _depth === 0) {
+    for (const baseUrl of bases.slice(0, 2)) {
+      await searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes);
+      if (items.length > 0) break;
+    }
+  }
+
+  if (query && items.length === 0 && _depth === 0 && hadAnySearchHtml) {
+    const recent = await withTimeout(searchSite(site, '', 1), 6000, 'recent-timeout').catch(() => []);
+    for (const it of recent) {
+      if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, query, { strict: false })) {
+        seenUrls.add(it.pageUrl);
+        items.push(it);
+      }
+    }
+  }
+
+  const debug = { siteId: site.id, query, resolvedBase, bases, rendererCalls, cacheHit: false, probes };
+  _searchCache.set(cacheKey, { t: Date.now(), items, debug });
+  return { items, debug };
+}
+
+async function searchSite(site, query = '', _depth = 0) {
+  const { items } = await searchSiteWithMeta(site, query, _depth);
   return items;
 }
 
@@ -323,25 +792,24 @@ function collectMediaUrlsFromText(text, baseUrl) {
   for (let raw of matches) {
     raw = raw.replace(/[,;]+$/, '');
     const abs = absoluteUrl(baseUrl, raw);
-    if (!abs || IMAGE_EXT_RE.test(abs)) continue;
-    if (VIDEO_EXT_RE.test(abs) || FILE_HOSTS.test(abs)) out.add(abs);
+    if (!abs || isImageOrProxyUrl(abs)) continue;
+    if (VIDEO_EXT_RE.test(abs) || /workers\.dev|pixeldrain\.(dev|com)\/api\/file|pixeldrain\.(dev|com)\/u\//i.test(abs)) {
+      out.add(abs);
+    }
   }
   return [...out];
 }
 
-function addLink(found, url, meta = {}, forceDirect = false) {
-  if (isBlockedUrl(url) || IMAGE_EXT_RE.test(url)) return;
+function addDirect(found, url, meta = {}) {
+  if (isBlockedUrl(url) || isImageOrProxyUrl(url)) return;
   if (/pixeldrain\.(dev|com)\/u\/([a-zA-Z0-9]+)/i.test(url)) {
     const id = url.match(/pixeldrain\.(dev|com)\/u\/([a-zA-Z0-9]+)/i)[2];
     url = `https://pixeldrain.dev/api/file/${id}?download`;
-    forceDirect = true;
   }
-  const isDirect = forceDirect || VIDEO_EXT_RE.test(url) || /\/api\/file\//i.test(url);
-  const key = `link|${url}`;
+  const key = `direct|${url}`;
   if (found.has(key)) return;
   found.set(key, {
-    ...(isDirect ? { url } : { externalUrl: url }),
-    rawUrl: url,
+    url,
     host: meta.host || parseHost(url),
     mirrorLabel: meta.mirrorLabel || '',
     quality: meta.quality || parseQuality(url),
@@ -352,41 +820,244 @@ function addLink(found, url, meta = {}, forceDirect = false) {
   });
 }
 
-async function resolveDownload(url, found, responseHosts, meta = {}, depth = 0) {
-  if (isBlockedUrl(url) || IMAGE_EXT_RE.test(url) || depth > 2) return;
-  try { responseHosts.add(new URL(url).hostname); } catch (_) {}
+function addExternal(found, externalUrl, meta = {}) {
+  if (isBlockedUrl(externalUrl) || isImageOrProxyUrl(externalUrl)) return;
+  const key = `ext|${externalUrl}`;
+  if (found.has(key)) return;
+  found.set(key, {
+    externalUrl,
+    host: meta.host || parseHost(externalUrl),
+    mirrorLabel: meta.mirrorLabel || '',
+    quality: meta.quality || parseQuality(externalUrl),
+    size: meta.size || '',
+    sizeBytes: meta.sizeBytes || 0,
+    releaseTitle: meta.releaseTitle || '',
+    ...meta.releaseMeta,
+  });
+}
 
-  addLink(found, url, meta, VIDEO_EXT_RE.test(url));
-
-  if (!FILE_HOSTS.test(url) && !/download|mirror|get-?link|file/i.test(url)) return;
-
+async function resolveViaBrowserless(url, found, responseHosts, meta = {}) {
+  const token = process.env.BROWSERLESS_TOKEN;
+  if (!token || isBlockedUrl(url) || isImageOrProxyUrl(url)) return;
   try {
-    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false });
-    if (!html || isBlockedUrl(finalUrl)) return;
+    const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
+    const r = await axios.post(
+      `${base}/content?token=${encodeURIComponent(token)}`,
+      { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 18000 } },
+      { timeout: 20000 }
+    );
+    const html = String(r.data || '');
+    try { responseHosts.add(new URL(url).hostname); } catch (_) {}
+    for (const u of collectMediaUrlsFromText(html, url)) {
+      addDirect(found, u, { ...meta, host: parseHost(u) });
+    }
+  } catch (_) {}
+}
+
+async function probeMediaOrRedirect(url, referer) {
+  try {
+    const res = await http.get(url, {
+      maxRedirects: 0,
+      validateStatus: (s) => s >= 200 && s < 400,
+      headers: {
+        'User-Agent': USER_AGENT,
+        ...(referer ? { Referer: referer } : {}),
+      },
+    });
+    const loc = res.headers?.location;
+    const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+    if (loc) {
+      const abs = absoluteUrl(url, loc);
+      if (abs && !isImageOrProxyUrl(abs)) {
+        if (VIDEO_EXT_RE.test(abs) || /workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(abs)) {
+          return { directUrl: abs };
+        }
+        return { followUrl: abs };
+      }
+    }
+    if (ct.startsWith('video/') || /octet-stream|application\/x-mpegurl|application\/vnd\.apple\.mpegurl/i.test(ct)) {
+      return { directUrl: url };
+    }
+    return { html: typeof res.data === 'string' ? res.data : '' };
+  } catch (_) {
+    return {};
+  }
+}
+
+async function resolveHubCloud(url, found, responseHosts, meta = {}) {
+  try {
+    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+    if (isBlockedUrl(finalUrl)) return;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
-    addLink(found, finalUrl, meta, VIDEO_EXT_RE.test(finalUrl));
+    if (VIDEO_EXT_RE.test(finalUrl)) {
+      addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
+      return;
+    }
+
     for (const u of collectMediaUrlsFromText(html, finalUrl)) {
-      addLink(found, u, { ...meta, host: parseHost(u) }, VIDEO_EXT_RE.test(u));
+      addDirect(found, u, { ...meta, host: parseHost(u) });
     }
 
     const $ = cheerio.load(html);
-    const nested = [];
+    const nextLinks = new Set();
     $('a[href], iframe[src]').each((_, el) => {
       const href = $(el).attr('href') || $(el).attr('src') || '';
-      const abs = absoluteUrl(finalUrl, href);
-      if (!abs || IMAGE_EXT_RE.test(abs)) return;
-      if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs) || /download|mirror|cloud|pixeldrain|hubcloud|gdflix/i.test(abs)) {
-        nested.push(abs);
+      if (/gamerxyt\.com|pixeldrain|hubcloud\.(day|club)|workers\.dev|\/api\/file/i.test(href)) {
+        const abs = absoluteUrl(finalUrl, href);
+        if (abs && !isImageOrProxyUrl(abs)) nextLinks.add(abs);
       }
     });
-    for (const n of [...new Set(nested)].slice(0, 12)) {
-      addLink(found, n, { ...meta, host: parseHost(n) }, VIDEO_EXT_RE.test(n));
-      if (FILE_HOSTS.test(n) && depth < 2) {
-        await resolveDownload(n, found, responseHosts, meta, depth + 1);
+    for (const gm of html.match(/https?:\/\/gamerxyt\.com\/[^\s"'<>]+/gi) || []) {
+      if (!isImageOrProxyUrl(gm)) nextLinks.add(gm);
+    }
+
+    await Promise.allSettled(
+      [...nextLinks].slice(0, 8).map(async (next) => {
+        if (VIDEO_EXT_RE.test(next) || /pixeldrain.*\/api\/file/i.test(next)) {
+          addDirect(found, next, { ...meta, host: parseHost(next) });
+          return;
+        }
+        try {
+          const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(next, { renderJs: false, allowRenderer: false });
+          if (isBlockedUrl(f2)) return;
+          try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
+          if (VIDEO_EXT_RE.test(f2)) addDirect(found, f2, { ...meta, host: parseHost(f2) });
+          for (const u of collectMediaUrlsFromText(h2, f2)) {
+            addDirect(found, u, { ...meta, host: parseHost(u) });
+          }
+          for (const p of h2.match(/https?:\/\/pixeldrain\.(dev|com)\/(?:u|api\/file)\/[a-zA-Z0-9]+[^\s"'<>]*/gi) || []) {
+            addDirect(found, p, { ...meta, host: parseHost(p) });
+          }
+        } catch (_) {}
+      })
+    );
+  } catch (_) {}
+
+  if (![...found.values()].some((x) => x.url)) {
+    await resolveViaBrowserless(url, found, responseHosts, meta);
+  }
+}
+
+async function resolveGdflix(url, found, responseHosts, meta = {}, depth = 0) {
+  if (depth > 2) return;
+  try {
+    const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+    if (isBlockedUrl(finalUrl)) return;
+    try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
+
+    if (VIDEO_EXT_RE.test(finalUrl)) {
+      addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
+      return;
+    }
+    if (/hubcloud\./i.test(finalUrl)) {
+      await resolveHubCloud(finalUrl, found, responseHosts, meta);
+      return;
+    }
+
+    for (const u of collectMediaUrlsFromText(html, finalUrl)) {
+      addDirect(found, u, { ...meta, host: parseHost(u) });
+    }
+
+    const $ = cheerio.load(html);
+    const candidates = [];
+    $('a[href]').each((_, el) => {
+      const href = $(el).attr('href') || '';
+      const text = $(el).text() || '';
+      if (
+        /\/(?:cflare|mega|zfile|dl|instant|worker)\b|hubcloud|gofile|pixeldrain|workers\.dev|drive\.google|download/i.test(
+          `${href} ${text}`
+        )
+      ) {
+        const abs = absoluteUrl(finalUrl, href);
+        if (abs && !isImageOrProxyUrl(abs) && !/\/login\b/i.test(abs)) candidates.push(abs);
+      }
+    });
+
+    for (const cand of candidates.slice(0, 6)) {
+      if (/hubcloud\./i.test(cand)) {
+        await resolveHubCloud(cand, found, responseHosts, meta);
+      } else if (VIDEO_EXT_RE.test(cand)) {
+        addDirect(found, cand, { ...meta, host: parseHost(cand) });
+      } else if (/\/(?:cflare|mega|zfile|dl|instant|worker)\b/i.test(cand)) {
+        const probed = await probeMediaOrRedirect(cand, finalUrl);
+        if (probed.directUrl) {
+          addDirect(found, probed.directUrl, { ...meta, host: parseHost(probed.directUrl) });
+        } else if (probed.followUrl) {
+          await resolveGdflix(probed.followUrl, found, responseHosts, meta, depth + 1);
+        }
       }
     }
   } catch (_) {}
+
+  if (![...found.values()].some((x) => x.url)) {
+    await resolveViaBrowserless(url, found, responseHosts, meta);
+  }
+}
+
+async function resolveDownload(url, found, responseHosts, meta = {}) {
+  if (isBlockedUrl(url) || isImageOrProxyUrl(url)) return;
+  try { responseHosts.add(new URL(url).hostname); } catch (_) {}
+
+  const beforeDirect = [...found.values()].filter((x) => x.url).length;
+
+  if (/hubcloud\.(one|cx|ink|dad|mov|xyz|club|day|fans)/i.test(url) || /gamerxyt\.com/i.test(url)) {
+    await resolveHubCloud(url, found, responseHosts, meta);
+  } else if (/(?:[a-z0-9-]+\.)?gdflix\.(io|dev|dad|vip)|new12\.gdflix\.io/i.test(url)) {
+    await resolveGdflix(url, found, responseHosts, meta);
+  } else if (/links\.kmhd\.me/i.test(url)) {
+    try {
+      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+      if (!isBlockedUrl(finalUrl)) {
+        try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
+        if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
+        for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
+        const $ = cheerio.load(html);
+        const nested = [];
+        $('a[href], iframe[src]').each((_, el) => {
+          const href = $(el).attr('href') || $(el).attr('src') || '';
+          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|pixeldrain|workers\.dev|gofile|drive\.google/i.test(href)) {
+            const abs = absoluteUrl(finalUrl, href);
+            if (abs && !isImageOrProxyUrl(abs)) nested.push(abs);
+          }
+        });
+        for (const n of nested.slice(0, 6)) {
+          if (/hubcloud\./i.test(n)) await resolveHubCloud(n, found, responseHosts, meta);
+          else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(n)) await resolveGdflix(n, found, responseHosts, meta);
+          else if (VIDEO_EXT_RE.test(n) || /pixeldrain.*\/api\/file/i.test(n)) addDirect(found, n, { ...meta, host: parseHost(n) });
+          else addExternal(found, n, meta);
+        }
+      }
+    } catch (_) {}
+  } else if (VIDEO_EXT_RE.test(url) || /pixeldrain.*\/api\/file/i.test(url) || /pixeldrain\.(dev|com)\/u\//i.test(url)) {
+    addDirect(found, url, { ...meta, host: parseHost(url) });
+  } else {
+    try {
+      const { html, finalUrl } = await fetchHtmlWithFallback(url, { renderJs: false, allowRenderer: false });
+      if (!isBlockedUrl(finalUrl)) {
+        try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
+        if (VIDEO_EXT_RE.test(finalUrl)) addDirect(found, finalUrl, { ...meta, host: parseHost(finalUrl) });
+        for (const u of collectMediaUrlsFromText(html, finalUrl)) addDirect(found, u, { ...meta, host: parseHost(u) });
+        const $ = cheerio.load(html);
+        const hc = [];
+        $('a[href]').each((_, el) => {
+          const href = $(el).attr('href') || '';
+          if (/hubcloud\.|(?:[a-z0-9-]+\.)?gdflix\.|pixeldrain|links\.kmhd\.me/i.test(href)) {
+            const abs = absoluteUrl(finalUrl, href);
+            if (abs && !isImageOrProxyUrl(abs)) hc.push(abs);
+          }
+        });
+        for (const h of hc.slice(0, 6)) {
+          if (/hubcloud\./i.test(h)) await resolveHubCloud(h, found, responseHosts, meta);
+          else if (/(?:[a-z0-9-]+\.)?gdflix\./i.test(h)) await resolveGdflix(h, found, responseHosts, meta);
+          else addDirect(found, h, { ...meta, host: parseHost(h) });
+        }
+      }
+    } catch (_) {}
+  }
+
+  const afterDirect = [...found.values()].filter((x) => x.url).length;
+  if (afterDirect === beforeDirect) addExternal(found, url, meta);
 }
 
 async function runPool(items, concurrency, fn) {
@@ -404,76 +1075,96 @@ async function runPool(items, concurrency, fn) {
 async function extractStreams(pageUrl, site) {
   const cacheKey = `${site.id}|${pageUrl}`;
   const cached = _streamCache.get(cacheKey);
-  if (cached && Date.now() - cached.t < STREAM_TTL) return cached.data;
+  if (cached) {
+    const ttl = cached.data?.streams?.length ? STREAM_TTL : STREAM_EMPTY_TTL;
+    if (Date.now() - cached.t < ttl) return cached.data;
+  }
 
   const responseHosts = new Set();
   const found = new Map();
+  let fetchReason = 'ok';
 
   try {
-    const { html, finalUrl } = await fetchHtmlWithFallback(pageUrl, { renderJs: site.id === 'katmoviehd' });
+    const renderJs = site.id === 'katmoviehd';
+    const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, { renderJs, allowRenderer: true });
+    fetchReason = reason;
     try { responseHosts.add(new URL(finalUrl).hostname); } catch (_) {}
 
     const $ = cheerio.load(String(html || ''));
     const pageTitle = cleanTitle(
-      $('h1, .entry-title, .post-title, title, .mainTitle').first().text(),
+      $('h1, .entry-title, .post-title, title, .mainTitle')
+        .first()
+        .text()
+        .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, ''),
       finalUrl
     );
 
     const secondaryPages = [];
     const candidates = [];
 
+    $('a[href*="/internal/"]').each((_, el) => {
+      const abs = absoluteUrl(finalUrl, $(el).attr('href') || '');
+      if (!abs || isImageOrProxyUrl(abs)) return;
+      const label = ($(el).text() || $(el).attr('title') || '').replace(/\s+/g, ' ').trim();
+      const releaseMeta = parseReleaseMeta(`${pageTitle} ${label}`);
+      secondaryPages.push({
+        href: abs,
+        meta: {
+          mirrorLabel: (label || parseHost(abs)).slice(0, 60),
+          quality: releaseMeta.quality,
+          size: releaseMeta.size,
+          sizeBytes: releaseMeta.sizeBytes,
+          releaseTitle: label && label.length > 8 ? label : pageTitle,
+          releaseMeta,
+        },
+      });
+    });
+
     $('a[href], button[data-href], button[data-url], iframe[src], source[src], video[src]').each((_, el) => {
       const $el = $(el);
       const rawHref = $el.attr('href') || $el.attr('data-href') || $el.attr('data-url') || $el.attr('src') || '';
       const abs = absoluteUrl(finalUrl, rawHref);
-      if (!abs || IMAGE_EXT_RE.test(abs)) return;
+      if (!abs || isImageOrProxyUrl(abs)) return;
 
       const parentText = $el.closest('p, div, tr, li, section, article').text().replace(/\s+/g, ' ').trim();
       const label = ($el.attr('title') || $el.text() || '').replace(/\s+/g, ' ').trim();
-      const releaseMeta = parseReleaseMeta(`${pageTitle} ${label} ${parentText.slice(0, 260)}`);
+      const releaseMeta = parseReleaseMeta(`${pageTitle} ${label} ${parentText.slice(0, 240)}`);
       const meta = {
-        mirrorLabel: (label || parseHost(abs)).slice(0, 70),
+        mirrorLabel: (label || parseHost(abs)).slice(0, 60),
         quality: releaseMeta.quality,
         size: releaseMeta.size,
         sizeBytes: releaseMeta.sizeBytes,
-        releaseTitle: label && label.length > 8 ? label.slice(0, 120) : pageTitle,
+        releaseTitle: label && label.length > 8 ? label : pageTitle,
         releaseMeta,
       };
 
-      if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) {
-        candidates.push({ href: abs, meta });
-      } else if (/\/(?:internal|download|links?|get-?link|mirror|file|watch)\b/i.test(abs)) {
-        secondaryPages.push({ href: abs, meta });
-      }
+      if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs)) candidates.push({ href: abs, meta });
+      else if (/\/(download|links?|get-?link|mirror|file|watch|internal)\b/i.test(abs)) secondaryPages.push({ href: abs, meta });
     });
 
-    await runPool(secondaryPages.slice(0, 28), 5, async (sec) => {
-      const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false });
-      if (!h2 || isBlockedUrl(f2)) return;
+    await runPool(secondaryPages.slice(0, 24), 5, async (sec) => {
+      const { html: h2, finalUrl: f2 } = await fetchHtmlWithFallback(sec.href, { renderJs: false, allowRenderer: false });
+      if (isBlockedUrl(f2)) return;
       try { responseHosts.add(new URL(f2).hostname); } catch (_) {}
 
-      const $$ = cheerio.load(h2);
+      const $$ = cheerio.load(String(h2 || ''));
       $$('a[href], iframe[src]').each((_, el) => {
         const abs = absoluteUrl(f2, $$(el).attr('href') || $$(el).attr('src') || '');
-        if (!abs || IMAGE_EXT_RE.test(abs)) return;
-        const lbl = ($$(el).text() || '').replace(/\s+/g, ' ').trim();
-        const rel = lbl ? parseReleaseMeta(`${sec.meta.releaseTitle} ${lbl}`) : sec.meta.releaseMeta;
-        const nextMeta = {
-          ...sec.meta,
-          mirrorLabel: (lbl || sec.meta.mirrorLabel || parseHost(abs)).slice(0, 70),
-          quality: rel?.quality || sec.meta.quality,
-          size: rel?.size || sec.meta.size,
-          sizeBytes: rel?.sizeBytes || sec.meta.sizeBytes,
-          releaseMeta: rel || sec.meta.releaseMeta,
-        };
-        if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs) || /download|mirror|cloud|drive|gofile|pixeldrain|hubcloud|gdflix|kmhd/i.test(abs)) {
-          candidates.push({ href: abs, meta: nextMeta });
+        if (!abs || isImageOrProxyUrl(abs)) return;
+        if (FILE_HOSTS.test(abs) || VIDEO_EXT_RE.test(abs) || /download|mirror|cloud|drive|gofile|pixeldrain|hubcloud|kmhd/i.test(abs)) {
+          candidates.push({ href: abs, meta: sec.meta });
         }
       });
-      for (const u of collectMediaUrlsFromText(h2, f2)) {
-        candidates.push({ href: u, meta: sec.meta });
-      }
+      for (const u of collectMediaUrlsFromText(h2, f2)) candidates.push({ href: u, meta: sec.meta });
     });
+
+    for (const u of collectMediaUrlsFromText(html, finalUrl)) {
+      const releaseMeta = parseReleaseMeta(pageTitle);
+      candidates.push({
+        href: u,
+        meta: { mirrorLabel: parseHost(u), quality: releaseMeta.quality, size: releaseMeta.size, sizeBytes: releaseMeta.sizeBytes, releaseTitle: pageTitle, releaseMeta },
+      });
+    }
 
     const seenHref = new Set();
     const uniqueCandidates = candidates.filter((c) => {
@@ -482,23 +1173,27 @@ async function extractStreams(pageUrl, site) {
       return true;
     });
 
-    await runPool(uniqueCandidates.slice(0, 60), 6, async (cand) => {
+    await runPool(uniqueCandidates.slice(0, 40), 6, async (cand) => {
       await resolveDownload(cand.href, found, responseHosts, cand.meta);
     });
-  } catch (_) {}
+  } catch (err) {
+    fetchReason = err.message || 'extract-error';
+  }
 
   const streams = [...found.values()].map((item) => ({ ...item, sourceSite: site.name }));
-  const data = { streams, responseHosts: [...responseHosts] };
+  const data = { streams, responseHosts: [...responseHosts], fetchReason };
   _streamCache.set(cacheKey, { t: Date.now(), data });
   return data;
 }
 
 module.exports = {
   searchSite,
+  searchSiteWithMeta,
   extractStreams,
   clearCache,
   cleanTitle,
   isBlockedUrl,
+  isImageOrProxyUrl,
   fetchHtmlWithFallback,
   http,
 };
