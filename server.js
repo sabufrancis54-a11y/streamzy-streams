@@ -107,6 +107,18 @@ function isSiteSkipped(site) {
   return Boolean(site?.disabled || site?.skipInSearch);
 }
 
+// Stremio exposes movie/series types; anime is a content category, not a
+// separate Stremio type. Keep anime-only providers out of movie catalogs.
+function isAnimeOnlySite(site) {
+  return Array.isArray(site?.types) && site.types.includes('anime');
+}
+
+function isAnimeMetadata(meta) {
+  const genres = Array.isArray(meta?.genres) ? meta.genres : [];
+  const haystack = `${genres.join(' ')} ${meta?.description || ''}`.toLowerCase();
+  return /\banime\b|\banimation\b/.test(haystack);
+}
+
 function buildManifest(baseUrl) {
   const localLogo = findLocalLogo();
   const logoUrl = localLogo ? `${baseUrl}/logo.png` : undefined;
@@ -115,7 +127,7 @@ function buildManifest(baseUrl) {
   for (const s of sites) {
     if (isSiteSkipped(s)) continue;
     const siteName = getSiteName(s);
-    catalogs.push({
+    if (!isAnimeOnlySite(s)) catalogs.push({
       type: 'movie',
       id: `scrape_${s.id}`,
       name: siteName,
@@ -125,7 +137,7 @@ function buildManifest(baseUrl) {
     catalogs.push({
       type: 'series',
       id: `scrape_series_${s.id}`,
-      name: `${siteName} Series`,
+      name: isAnimeOnlySite(s) ? `${siteName} Anime` : `${siteName} Series`,
       extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }],
       extraSupported: ['search', 'skip'],
     });
@@ -141,7 +153,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.7.0',
+    version: '4.7.1',
     name: 'Streamzy Streams',
     description: 'Direct HTTPS movie & series streams across MalluMV, DVDPlay, MovieNation, PikaHD & KatMovieHD.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -235,7 +247,7 @@ async function catalogHandler(req, res) {
     const rawCatId = req.params.id.replace(/^scrape_(series_)?/, '');
     const site = siteById[rawCatId];
     if (!site) return res.json({ metas: [] });
-    if (isSiteSkipped(site)) return res.json({ metas: [], cacheMaxAge: 120 });
+    if (isSiteSkipped(site) || (isAnimeOnlySite(site) && type !== 'series')) return res.json({ metas: [], cacheMaxAge: 120 });
 
     const extra = { ...parseExtra(req.params.extra), ...req.query };
     const query = typeof extra.search === 'string' ? extra.search.trim() : '';
@@ -283,7 +295,7 @@ app.get('/meta/:type/:id.json', async (req, res) => {
 
     const sep = raw.indexOf(':');
     const site = siteById[raw.slice(0, sep)];
-    if (!site) return res.json({ meta: null });
+    if (!site || (isAnimeOnlySite(site) && type !== 'series')) return res.json({ meta: null });
 
     const pageUrl = Buffer.from(raw.slice(sep + 1), 'base64url').toString('utf8');
     const baseUrl = getBaseUrl(req);
@@ -345,41 +357,46 @@ function titleQueryFromUrl(pageUrl) {
   }
 }
 
+function titleTokenSet(value) {
+  const stop = new Set(['the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'to', 'for']);
+  return [...new Set(normTitle(value).split(' ').filter((t) => t.length >= 2 && !stop.has(t)))];
+}
+
 function titleMatchesTarget(candidateTitle, targetQuery) {
-  const targetTokens = normTitle(targetQuery).split(' ').filter((t) => t.length >= 2);
-  if (!targetTokens.length) return true;
-  const candTokens = new Set(normTitle(candidateTitle).split(' ').filter((t) => t.length >= 2));
-  if (!candTokens.size) return false;
-  return targetTokens.some((t) => candTokens.has(t));
+  const targetTokens = titleTokenSet(targetQuery);
+  if (!targetTokens.length) return false;
+  const candidateTokens = new Set(titleTokenSet(candidateTitle));
+  if (!candidateTokens.size) return false;
+  const matched = targetTokens.filter((t) => candidateTokens.has(t) ||
+    (t.length >= 4 && [...candidateTokens].some((c) => c.startsWith(t) || t.startsWith(c))));
+  const required = targetTokens.length <= 2 ? targetTokens.length : Math.max(2, Math.ceil(targetTokens.length * 0.6));
+  return matched.length >= required;
 }
 
 function scoreCandidates(items, query) {
+  const qTokens = titleTokenSet(query);
+  if (!qTokens.length) return [];
+
+  const minMatches = qTokens.length <= 2 ? qTokens.length : Math.max(2, Math.ceil(qTokens.length * 0.6));
   const normQ = normTitle(query);
-  const qTokens = normQ.split(' ').filter((t) => t.length >= 2);
-  if (!qTokens.length) return items.slice(0, 5);
-
-  // Require ~50% of tokens (min 1). Prevents zero results on long titles.
-  const minScore = Math.max(2, Math.ceil(qTokens.length * 0.5) * 2);
-
-  const scored = items
-    .map((it) => {
-      const normItem = normTitle(`${it.title || ''} ${titleQueryFromUrl(it.pageUrl || '')}`);
-      const itemTokens = new Set(normItem.split(' ').filter((t) => t.length >= 2));
-      let score = 0;
-      for (const t of qTokens) {
-        if (itemTokens.has(t)) score += 2;
-        else if (normItem.includes(t)) score += 1;
+  return (items || []).map((item) => {
+    const normItem = normTitle(`${item.title || ''} ${titleQueryFromUrl(item.pageUrl || '')}`);
+    const itemTokens = new Set(titleTokenSet(normItem));
+    let matched = 0;
+    let score = 0;
+    for (const token of qTokens) {
+      if (itemTokens.has(token)) { matched += 1; score += 3; }
+      else if (token.length >= 4 && [...itemTokens].some((candidate) => candidate.startsWith(token) || token.startsWith(candidate))) {
+        matched += 1;
+        score += 1;
       }
-      if (normQ && normItem && (normItem.includes(normQ) || normQ.includes(normItem))) score += 4;
-      // soft year bonus handled by caller
-      return { item: it, score, normLen: normItem.length };
-    })
-    .sort((a, b) => b.score - a.score || a.normLen - b.normLen);
-
-  const filtered = scored.filter((x) => x.score >= minScore);
-  // Always keep top matches so DVDPlay/MovieNation/etc still contribute
-  const pool = filtered.length ? filtered : scored.filter((x) => x.score > 0).slice(0, 5);
-  return (pool.length ? pool : scored.slice(0, 3)).map((x) => x.item);
+    }
+    if (normQ && normItem.includes(normQ)) score += 5;
+    return { item, matched, score, normLen: normItem.length };
+  })
+    .filter((entry) => entry.matched >= minMatches)
+    .sort((a, b) => b.score - a.score || a.normLen - b.normLen)
+    .map((entry) => entry.item);
 }
 
 const _dynamicAllowedHosts = new Set();
@@ -605,7 +622,8 @@ async function extractFromImdbId(rawId, type) {
 
     const title = meta.name;
     const year = meta.year || String(meta.releaseInfo || '').slice(0, 4);
-    const activeSites = sites.filter((s) => !isSiteSkipped(s));
+    const animeMeta = isAnimeMetadata(meta);
+    const activeSites = sites.filter((s) => !isSiteSkipped(s) && (!isAnimeOnlySite(s) || animeMeta));
     console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', `across ${activeSites.length} sites`);
 
     const out = [];
@@ -868,7 +886,7 @@ app.get('/stream/:type/:id.json', async (req, res) => {
       const baseId = parts.length >= 2 ? `${parts[0]}:${parts[1]}` : raw;
       const sep = baseId.indexOf(':');
       const site = siteById[baseId.slice(0, sep)];
-      if (!site) return res.json({ streams: [] });
+      if (!site || (isAnimeOnlySite(site) && type !== 'series')) return res.json({ streams: [] });
       const pageUrl = Buffer.from(baseId.slice(sep + 1), 'base64url').toString('utf8');
       extracted = await extractAcrossSites(site, pageUrl);
     }
@@ -955,14 +973,23 @@ app.get('/proxy', async (req, res) => {
       validateStatus: () => true,
       headers,
     });
-    req.on('close', () => {
-      try { upstream?.data?.destroy?.(); } catch (_) {}
+    // The incoming request's close event can fire after its body is consumed;
+    // listen to the outgoing response so a healthy stream is not cut off early.
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        try { upstream?.data?.destroy?.(); } catch (_) {}
+      }
     });
     res.status(upstream.status);
-    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
       if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    upstream.data.on('error', () => {
+      if (!res.headersSent) res.status(502);
+      res.end();
+    });
     upstream.data.pipe(res);
   } catch (_) {
     try { upstream?.data?.destroy?.(); } catch (_) {}
@@ -1159,7 +1186,7 @@ app.get('/', (req, res) => {
         ${logo ? `<img src="${logo}" alt="logo"/>` : ''}
         <div>
           <h1>Streamzy Streams</h1>
-          <div class="sub">v4.7.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
+          <div class="sub">v4.7.1 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
         </div>
       </div>
 

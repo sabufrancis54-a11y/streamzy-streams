@@ -480,10 +480,9 @@ function tokenMatchStats(title, pageUrl, query) {
 function matchesQuery(title, pageUrl, query, { strict = false } = {}) {
   const { hits, total, ratio } = tokenMatchStats(title, pageUrl, query);
   if (total === 0) return true;
-  if (strict) return hits === total;
+  if (strict || total === 2) return hits === total;
   if (total === 1) return hits >= 1;
-  if (total === 2) return hits >= 1 && ratio >= 0.5;
-  return hits >= 1 && ratio >= 0.34;
+  return hits >= 2 && ratio >= 0.5;
 }
 
 function withTimeout(promise, ms, label = 'timeout') {
