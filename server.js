@@ -825,7 +825,7 @@ app.get('/debug/search', async (req, res) => {
   if (!site) return res.status(400).json({ error: 'bad site' });
   const t0 = Date.now();
   try {
-    const result = await withTimeout(searchSiteWithMeta(site, q), 26000);
+    const result = await withTimeout(searchSiteWithMeta(site, q), 42000);
     const { items, debug } = result;
     res.json({
       count: items.length,

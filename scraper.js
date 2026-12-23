@@ -9,7 +9,7 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const http = axios.create({
-  timeout: 14000,
+  timeout: 7000,
   maxRedirects: 8,
   validateStatus: (s) => s >= 200 && s < 400,
   headers: {
@@ -130,7 +130,7 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
   }
 
   let lastReason = 'request-failed';
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 1; attempt += 1) {
     try {
       const res = await http.get(url);
       const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
@@ -614,7 +614,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (!clean || seenOrigins.has(originKey)) continue;
     seenOrigins.add(originKey);
     bases.push(clean);
-    if (bases.length >= (site.id === 'movienation' ? 3 : 2)) break;
+    if (bases.length >= 2) break;
   }
 
   const cacheKey = `${site.id}|${bases.join(',')}|${String(query).toLowerCase()}|d${_depth}`;
@@ -658,13 +658,13 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     let consecutiveSoft200 = 0;
     let stopHost = false;
 
-    for (const target of candidateUrls.slice(0, 4)) {
+    for (const target of candidateUrls.slice(0, query ? 2 : 2)) {
       if (stopHost) break;
       const allowRenderer = rendererCalls < MAX_SEARCH_RENDERER_CALLS;
       try {
         const { html, reason, rendererUsed } = await withTimeout(
           fetchHtmlWithFallback(target, { renderJs: site.id === 'katmoviehd', allowRenderer }),
-          6500,
+          5500,
           'search-timeout'
         );
         if (rendererUsed) rendererCalls += 1;
