@@ -733,6 +733,10 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
         );
         if (!html || /404|not found/i.test(reason)) continue;
         const $ = cheerio.load(html);
+        const h1Text = $('h1').first().text().replace(/\s+/g, ' ').trim();
+        const titleTag = $('title').first().text().replace(/\s+/g, ' ').trim();
+        if (/^(?:loading\.{0,3}|home)$/i.test(h1Text) && /^(?:loading\.{0,3}|home)$/i.test(titleTag)) continue;
+        if (/placehold\.co/i.test(html) && /^(?:home|loading\.{0,3})$/i.test(titleTag)) continue;
         const title = cleanTitle($('h1, .entry-title, .post-title, title').first().text(), finalUrl);
         if (!matchesQuery(title, finalUrl, query, { strict: false })) continue;
         seenUrls.add(finalUrl);
@@ -910,7 +914,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     if (items.length > 0 && query) break;
   }
 
-  if (query && items.length === 0 && _depth === 0) {
+  if (query && items.length === 0 && _depth === 0 && site.id === 'katmoviehd') {
     for (const baseUrl of bases.slice(0, 2)) {
       await searchKatMovieHdFallback(baseUrl, query, seenUrls, items, probes);
       if (items.length > 0) break;
