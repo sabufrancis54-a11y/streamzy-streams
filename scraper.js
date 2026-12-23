@@ -1,4 +1,4 @@
-﻿// scraper.js
+// scraper.js
 'use strict';
 
 const https = require('https');
@@ -76,7 +76,7 @@ function decodeHtmlEntities(str) {
   let out = String(str || '');
   const named = {
     amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
-    ndash: 'â€“', mdash: 'â€”', hellip: 'â€¦', raquo: 'Â»', laquo: 'Â«',
+    ndash: '–', mdash: '—', hellip: '…', raquo: '»', laquo: '«',
   };
   for (let i = 0; i < 3; i += 1) {
     const next = out
@@ -178,8 +178,8 @@ function cleanTitle(rawTitle, pageUrl = '') {
   const decoded = safeDecode(rawTitle);
   const cleaned = decoded
     .replace(/\s+/g, ' ')
-    .replace(/^(?:download|watch\s+online|stream)\s*[-â€“â€”:|]?\s*/i, '')
-    .replace(/\s*[-|â€“â€”]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
+    .replace(/^(?:download|watch\s+online|stream)\s*[-–—:|]?\s*/i, '')
+    .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
     .trim();
   if (!cleaned || cleaned.length < 2 || JUNK_TITLE_RE.test(cleaned)) {
     return pageUrl ? titleFromSlug(pageUrl) : 'Stream';
@@ -436,7 +436,7 @@ function parseReleaseMeta(raw) {
   const codecTag = /HEVC|x265|H\.?265/i.test(text) ? 'HEVC'
     : /AV1/i.test(text) ? 'AV1'
     : /AVC|x264|H\.?264/i.test(text) ? 'AVC' : '';
-  const cbfcMatch = text.match(/\bCBFC\s*(?:[-â€“â€”:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
+  const cbfcMatch = text.match(/\bCBFC\s*(?:[-–—:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
   const audioParts = [];
   if (/TrueHD\s*5\.1/i.test(text)) audioParts.push('TrueHD 5.1');
@@ -1412,7 +1412,7 @@ async function extractStreams(pageUrl, site) {
     const rawHeading = $('h1, .entry-title, .post-title, title, .mainTitle')
       .first()
       .text()
-      .replace(/\s*[-|â€“â€”]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
+      .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
     const pageTitle = ld.title || cleanTitle(rawHeading, finalUrl);
 
     const secondaryPages = [];
@@ -1570,7 +1570,3 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
-
-### Quick check
-Set-Location C:\Users\USER\stremio-adult-scraper
-node -c scraper.js; node -c server.js
