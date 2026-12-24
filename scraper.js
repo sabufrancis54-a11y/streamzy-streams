@@ -524,6 +524,15 @@ function hasExplicitNoResultsMarker($, html) {
   return /not\s+found|404/i.test(titleText) && String(html || '').length < 25000;
 }
 
+const _deadSearchPaths = new Map();
+const _feedRangeSig = new Map();
+function feedRangeSignature(cards) {
+  if (!Array.isArray(cards) || !cards.length) return '';
+  const first = String(cards[0]?.pageUrl || '').replace(/https?:\/\/[^/]+/i, '');
+  const last = String(cards[cards.length - 1]?.pageUrl || '').replace(/https?:\/\/[^/]+/i, '');
+  return `${cards.length}|${first}|${last}`;
+}
+
 const _homeSigCache = new Map();
 const HOME_SIG_TTL = 15 * 60 * 1000;
 
@@ -925,7 +934,9 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
       for (const v of variants) {
         const qEncoded = encodeURIComponent(v);
         const qPlus = qEncoded.replace(/%20/g, '+');
+        const deadSet = _deadSearchPaths.get(normalizeOrigin(baseUrl));
         for (const pat of paths) {
+          if (pat.includes('/search/') && deadSet && deadSet.has('/search/')) continue;
           const q = pat.includes('do=search') ? qPlus : qEncoded;
           const u = absoluteUrl(baseUrl, pat.replace('{q}', q));
           if (u && !candidateUrls.includes(u)) candidateUrls.push(u);
@@ -1011,10 +1022,21 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
         Boolean(effectiveQuery) &&
         rawCards.length >= 6 &&
         overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
+      if ((page.statusCode === 404 || /status code 404/i.test(String(reason || ''))) && /\/search\//i.test(target)) {
+        const originKey = normalizeOrigin(baseUrl);
+        const set = _deadSearchPaths.get(originKey) || new Set();
+        set.add('/search/');
+        _deadSearchPaths.set(originKey, set);
+      }
+      const isStaticFeedDump =
+        Boolean(effectiveQuery) &&
+        !anyQueryHit &&
+        rawCards.length >= 6 &&
+        highOverlap;
       const isSoft200Fallback =
         Boolean(effectiveQuery) &&
         !anyQueryHit &&
-        (rawCards.length === 0 || (explicitNoResults && highOverlap));
+        (rawCards.length === 0 || isStaticFeedDump || (explicitNoResults && highOverlap));
 
       probes.push({
         target,
@@ -1067,6 +1089,11 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
       `${archiveBase}/category/series/`,
       `${archiveBase}/tag/${encodeURIComponent(effectiveQuery.toLowerCase().replace(/\s+/g, '-'))}/`,
     ];
+    const seenRangeSigs = new Set();
+    const homeSigKey = `${normalizeOrigin(archiveBase)}|home`;
+    const cachedHomeSig = _feedRangeSig.get(homeSigKey);
+    if (cachedHomeSig) seenRangeSigs.add(cachedHomeSig);
+
     await runPool(archivePaths.slice(0, includeArchive || broad ? 6 : 3), 3, async (archUrl) => {
       if (searchTimedOut()) return;
       try {
@@ -1077,6 +1104,14 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
         );
         if (!res.html) return;
         const $a = cheerio.load(String(res.html));
+        const rawArch = [];
+        extractCandidateCards($a, archUrl, new Set(), '', false, rawArch);
+        const sig = feedRangeSignature(rawArch);
+        if (sig && seenRangeSigs.has(sig)) {
+          probes.push({ target: archUrl, statusCode: res.statusCode || 200, reason: res.reason, fallback: 'archive-pagination', fallbackFeed: true, skipped: 'duplicate-feed-range' });
+          return;
+        }
+        if (sig) seenRangeSigs.add(sig);
         const archItems = [];
         extractCandidateCards($a, archUrl, seenUrls, effectiveQuery, false, archItems);
         for (const it of archItems) {
