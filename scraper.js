@@ -163,6 +163,7 @@ function titleFromSlug(pageUrl) {
     const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
     return (
       safeDecode(seg)
+        .replace(/^page-\d+-+/i, '')
         .replace(/^\d+-download-/, '')
         .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
         .replace(/[-_]+/g, ' ')
@@ -303,18 +304,20 @@ async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = tr
           throw err;
         }
       }
+      const statusCode = Number(res.status) || 200;
       const rawHtml = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
       const finalUrl = res.request?.res?.responseUrl || url;
       const isCfError =
+        statusCode === 403 || statusCode === 429 ||
         /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(rawHtml);
       if (!isBlockedUrl(finalUrl) && rawHtml.length > 20 && !isCfError) {
         if (rejectSoftShell && isSvelteKitLoadingShell(rawHtml)) {
           lastReason = 'sveltekit-soft-shell';
           break;
         }
-        return { html: unpackPackerJs(rawHtml), finalUrl, reason: 'ok', rendererUsed: false };
+        return { html: unpackPackerJs(rawHtml), finalUrl, statusCode, reason: 'ok', rendererUsed: false };
       }
-      lastReason = isCfError ? 'cf-challenge-or-5xx' : `short-html-${rawHtml.length}`;
+      lastReason = isCfError ? `http-${statusCode}-waf` : `short-html-${rawHtml.length}`;
     } catch (err) {
       lastReason = err.message || 'http-error';
     }
@@ -494,6 +497,8 @@ function buildQueryVariants(query, siteId = '') {
   if (!raw) return [''];
   const effectiveQuery = siteId === 'pikahd' ? normalizeAnimeQuery(raw) : raw;
   const variants = [effectiveQuery];
+  const beforeColon = raw.split(':')[0].trim();
+  if (beforeColon && beforeColon.length >= 2 && !variants.includes(beforeColon)) variants.push(beforeColon);
   if (raw !== effectiveQuery && !variants.includes(raw)) variants.push(raw);
   const tokens = coreTokens(effectiveQuery);
   if (tokens.length) {
@@ -871,7 +876,7 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
   }
 }
 
-async function searchSiteWithMeta(site, query = '', _depth = 0) {
+async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive = false, broad = false } = {}) {
   const searchStartedAt = Date.now();
   const SEARCH_BUDGET_MS = Number(process.env.SEARCH_BUDGET_MS) || 18000;
   const searchTimedOut = () => Date.now() - searchStartedAt >= SEARCH_BUDGET_MS;
@@ -892,7 +897,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   }
 
   const effectiveQuery = query && site.id === 'pikahd' ? normalizeAnimeQuery(query) || query : query;
-  const cacheKey = `${site.id}|${bases.join(',')}|${String(effectiveQuery).toLowerCase()}|d${_depth}`;
+  const cacheKey = `${site.id}|${bases.join(',')}|${String(effectiveQuery).toLowerCase()}|d${_depth}|a${includeArchive?1:0}|b${broad?1:0}`;
   const cached = _searchCache.get(cacheKey);
   if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : SEARCH_EMPTY_TTL)) {
     return { items: cached.items, debug: { ...(cached.debug || {}), cacheHit: true } };
@@ -907,7 +912,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   let rendererCalls = 0;
   let feedHadEntries = false;
 
-  for (const baseUrl of bases) {
+  const effectiveBases = site.id === 'dvdplay' ? bases.slice(0, 1) : bases;
+  for (const baseUrl of effectiveBases) {
     if (searchTimedOut()) {
       probes.push({ baseUrl, skipped: 'search-budget-exceeded' });
       break;
@@ -1012,6 +1018,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
       probes.push({
         target,
+        statusCode: page.statusCode || 200,
         htmlLen: html.length,
         reason,
         rendererUsed,
@@ -1019,7 +1026,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
         overlap,
         anyQueryHit,
         explicitNoResults,
-        skipped: isSoft200Fallback ? 'soft-200-fallback' : null,
+        fallbackFeed: isSoft200Fallback,
+        skipped: isSoft200Fallback ? 'fallback-feed' : null,
       });
 
       if (isSoft200Fallback || rawCards.length === 0) continue;
@@ -1048,6 +1056,39 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
 
   }
 
+  if (effectiveQuery && (items.length === 0 || includeArchive || broad) && _depth === 0 && !searchTimedOut()) {
+    const archiveBase = effectiveBases[0] || resolvedBase;
+    const archivePaths = [
+      `${archiveBase}/?paged=2`,
+      `${archiveBase}/?page=2`,
+      `${archiveBase}/page/2/`,
+      `${archiveBase}/page/3/`,
+      `${archiveBase}/category/movies/`,
+      `${archiveBase}/category/series/`,
+      `${archiveBase}/tag/${encodeURIComponent(effectiveQuery.toLowerCase().replace(/\s+/g, '-'))}/`,
+    ];
+    await runPool(archivePaths.slice(0, includeArchive || broad ? 6 : 3), 3, async (archUrl) => {
+      if (searchTimedOut()) return;
+      try {
+        const res = await withTimeout(
+          fetchHtmlWithFallback(archUrl, { renderJs: false, allowRenderer: false }),
+          4500,
+          'archive-timeout'
+        );
+        if (!res.html) return;
+        const $a = cheerio.load(String(res.html));
+        const archItems = [];
+        extractCandidateCards($a, archUrl, seenUrls, effectiveQuery, false, archItems);
+        for (const it of archItems) {
+          if (!seenUrls.has(it.pageUrl)) {
+            seenUrls.add(it.pageUrl);
+            items.push({ ...it, isArchive: true });
+          }
+        }
+        probes.push({ target: archUrl, statusCode: res.statusCode || 200, reason: res.reason, fallback: 'archive-pagination', matched: archItems.length });
+      } catch (_) {}
+    });
+  }
   if (effectiveQuery && items.length === 0 && _depth === 0 && !searchTimedOut()) {
     if (site.id === 'pikahd') {
       await withTimeout(searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 6000, 'pikahd-fallback-budget').catch(() => {});

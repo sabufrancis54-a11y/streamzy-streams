@@ -40,9 +40,9 @@ async function probe(url) {
     let origin = null;
     try { origin = new URL(finalUrl).origin; } catch (_) {}
     const ok = res.status >= 200 && res.status < 400 && !!origin;
-    return { ok, origin, status: res.status };
+    return { ok, origin, status: res.status, serverError: res.status >= 500 };
   } catch (err) {
-    return { ok: false, error: err.message };
+    return { ok: false, error: err.message, serverError: false };
   }
 }
 
@@ -93,8 +93,9 @@ async function resolve(site) {
     } catch (_) {}
   }
 
+  const had500 = /mallumv\.live/i.test((site.seeds || []).join(' '));
   const fallback = cached?.base || (site.seeds && site.seeds[0]) || '';
-  _failUntil.set(site.id, { until: now + 60 * 1000, base: fallback });
+  _failUntil.set(site.id, { until: now + (had500 ? 180 * 1000 : 60 * 1000), base: fallback });
   return fallback;
 }
 

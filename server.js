@@ -171,7 +171,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '5.1.0',
+    version: '6.0.0',
     name: 'Streamzy Streams',
     description: 'Global title search across configured movie, series and anime metadata catalogs.',
     ...(logoUrl ? { logo: logoUrl } : {}),

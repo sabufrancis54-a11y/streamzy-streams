@@ -1,5 +1,7 @@
-# Streamzy v5.2.0 Patch Notes
+# Streamzy v6.0.0 Patch Notes
 
-- Bumped package version to `5.2.0`.
-- Includes `package.json`, `resolver.js`, `search-engine.js`, `render-build.sh`, `puppeteer.config.cjs`, `.gitignore`.
-- Apply the `fetchHtmlWithFallback` (403/WAF status & renderer policy) + `unpackPackerJs` guard in `scraper.js`, `5.2.0` manifest version + `normalizeAndShapeStreams` in `server.js`, and keep your `sites.js` in the repo root before pushing.
+- Bumped `package.json` version to `6.0.0`.
+- Updated `search-engine.js`: added `includeArchive` / `broad` second-pass matching (`tier: 'archive' | 'broad'`), stripped `page-XXXX-` slug prefixes, kept strict primary matching.
+- Updated `resolver.js`: added `serverError` flag and fast 180s cooldown for `500`/5xx responses (e.g. `mallumv.live`).
+- Updated `scraper.js`: preserved `statusCode` in probes, tagged latest-uploads-only responses as `fallback-feed` (`fallbackFeed: true`), added colon-split query variants, preferred primary `dvdplay` mirror for query fan-out, and added archive/pagination probing (`?paged=2`, `?page=2`, `/page/2/`, `/page/3/`, `/category/movies/`, `/category/series/`, `/tag/...`).
+- Wire `includeArchive` / `broad` and `6.0.0` in `server.js` before pushing.

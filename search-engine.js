@@ -105,7 +105,7 @@ function extractYear(value) {
   return match ? match[0] : '';
 }
 
-function titleMatch(candidate, query) {
+function titleMatch(candidate, query, { includeArchive = false, broad = false } = {}) {
   const queryText = String(query ?? '').trim();
   const qTokens = tokens(queryText);
   const compactQuery = compactTitle(queryText);
@@ -116,13 +116,14 @@ function titleMatch(candidate, query) {
   if (candidate && typeof candidate === 'object' && candidate.pageUrl) {
     try {
       const last = new URL(candidate.pageUrl).pathname.split('/').filter(Boolean).pop() || '';
-      candidateTitles.push(decodeURIComponent(last).replace(/\.(?:html?|php|aspx?)$/i, '').replace(/[-_]+/g, ' '));
+      candidateTitles.push(decodeURIComponent(last).replace(/^page-\d+-+/i, '').replace(/\.(?:html?|php|aspx?)$/i, '').replace(/[-_]+/g, ' '));
     } catch (_) {}
   }
   if (!candidateTitles.length) return { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'no-title' };
 
   let best = { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'no-match' };
   const queryYear = extractYear(queryText);
+  const isArchiveCandidate = Boolean(candidate && typeof candidate === 'object' && candidate.isArchive);
   for (const title of candidateTitles) {
     const normalized = normalizeTitle(title);
     const candidateCompact = normalized.replace(/\s+/g, '');
@@ -163,18 +164,38 @@ function titleMatch(candidate, query) {
     }
 
     const required = qTokens.length <= 2 ? qTokens.length : Math.max(2, Math.ceil(qTokens.length * 0.65));
-    const matched = qTokens.length === 0
+    let matched = qTokens.length === 0
       ? (compactPhraseMatch || compactTokenMatch)
       : hits >= required && coverage >= (qTokens.length <= 2 ? 1 : 0.65);
+
+    let tier = 'primary';
+    if (!matched && (includeArchive || broad) && qTokens.length >= 2 && hits >= 1) {
+      const longestToken = qTokens.slice().sort((a, b) => b.length - a.length)[0] || '';
+      const hasStrongToken = cTokens.some((t) => t === longestToken || (longestToken.length >= 5 && t.startsWith(longestToken)));
+      if (hasStrongToken && (broad || isArchiveCandidate)) {
+        matched = true;
+        tier = isArchiveCandidate ? 'archive' : 'broad';
+      }
+    }
 
     const candidateYear = extractYear(title);
     let yearAdjustment = 0;
     if (queryYear && candidateYear) yearAdjustment = queryYear === candidateYear ? 2 : -1.5;
     const exactPhraseBonus = compactPhraseMatch || compactTokenMatch ? 5 : 0;
-    const score = (tokenScore * 3) + exactPhraseBonus + yearAdjustment - Math.max(0, cTokens.length - qTokens.length) * 0.08;
+    const tierPenalty = tier === 'primary' ? 0 : tier === 'archive' ? -1.5 : -2.5;
+    const score = (tokenScore * 3) + exactPhraseBonus + yearAdjustment + tierPenalty - Math.max(0, cTokens.length - qTokens.length) * 0.08;
 
     if ((matched && !best.matched) || (matched === best.matched && score > best.score)) {
-      best = { matched, score, coverage, hits, total: qTokens.length, reason: matched ? 'title-match' : 'insufficient-overlap', title };
+      best = {
+        matched,
+        score,
+        coverage,
+        hits,
+        total: qTokens.length,
+        tier,
+        reason: matched ? (tier === 'primary' ? 'title-match' : `${tier}-match`) : 'insufficient-overlap',
+        title,
+      };
     }
   }
   return best;
@@ -188,15 +209,15 @@ function canonicalKey(candidate) {
   return `${normalized}|${year}`;
 }
 
-function rankCandidates(candidates, query) {
+function rankCandidates(candidates, query, opts = {}) {
   return (Array.isArray(candidates) ? candidates : [])
-    .map((candidate) => ({ candidate, ...titleMatch(candidate, query) }))
+    .map((candidate) => ({ candidate, ...titleMatch(candidate, query, opts) }))
     .filter((entry) => entry.matched)
     .sort((a, b) => b.score - a.score || String(a.candidate.title || a.candidate.name || '').localeCompare(String(b.candidate.title || b.candidate.name || '')));
 }
 
-function dedupeCandidates(candidates, query) {
-  const ranked = rankCandidates(candidates, query);
+function dedupeCandidates(candidates, query, opts = {}) {
+  const ranked = rankCandidates(candidates, query, opts);
   const output = [];
   const seenUrls = new Set();
   const seenTitles = new Set();
