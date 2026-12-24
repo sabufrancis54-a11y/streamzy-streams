@@ -67,24 +67,29 @@ test('search checks provider seeds beyond the first two domains', async () => {
   };
 
   resolver.resolve = async () => site.seeds[0];
+  const seenQueries = [];
   scraper.http.get = async (url) => {
-    const isTarget = url.startsWith('https://mirror-three.example/wp-json/wp/v2/search');
+    const parsed = new URL(url);
+    const query = parsed.searchParams.get('search') || '';
+    seenQueries.push({ host: parsed.hostname, query });
+    const isTarget = parsed.hostname === 'mirror-three.example' && query === 'RayGunn';
     return {
       status: 200,
       headers: { 'content-type': 'application/json' },
       data: isTarget
-        ? [{ title: { rendered: 'Mutiny (2026)' }, url: 'https://mirror-three.example/mutiny-2026/' }]
+        ? [{ title: { rendered: 'RayGunn (2025)' }, url: 'https://mirror-three.example/raygunn-2025/' }]
         : { items: [], source: 'fixture-empty-response' },
       request: { res: { responseUrl: url } },
     };
   };
 
   try {
-    const result = await scraper.searchSiteWithMeta(site, 'Mutiny');
+    const result = await scraper.searchSiteWithMeta(site, 'Ray Gunn');
     assert.equal(result.items.length, 1);
-    assert.equal(result.items[0].title, 'Mutiny (2026)');
+    assert.equal(result.items[0].title, 'RayGunn (2025)');
     assert(result.debug.bases.includes('https://mirror-three.example'));
     assert(result.debug.targetsAttempted >= 3);
+    assert(seenQueries.some((entry) => entry.host === 'mirror-three.example' && entry.query === 'RayGunn'), 'compact spelling must reach the third mirror');
   } finally {
     resolver.resolve = originalResolve;
     scraper.http.get = originalGet;

@@ -148,7 +148,11 @@ function titleMatch(candidate, query) {
     // substring matches that could accept a different title like "Gunners".
     const phraseInTitle = normalizedQuery.length >= 3 && ` ${normalized} `.includes(` ${normalizedQuery} `);
     const joinedTokenMatch = qTokens.length >= 2 && cTokens.some((token) => token === joinedQueryTokens);
-    const compactTokenMatch = candidateCompact === compactQuery || joinedTokenMatch;
+    const compactDistance = compactQuery.length >= 6 && candidateCompact.length >= 6
+      ? levenshteinAtMostTwo(compactQuery, candidateCompact)
+      : 3;
+    const compactNearMatch = compactDistance === 1;
+    const compactTokenMatch = candidateCompact === compactQuery || joinedTokenMatch || compactNearMatch;
     const compactPhraseMatch = phraseInTitle || compactTokenMatch;
 
     let hits = 0;

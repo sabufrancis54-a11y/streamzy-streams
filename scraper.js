@@ -6,6 +6,7 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const resolver = require('./resolver');
 const SearchEngine = require('./search-engine');
+const { buildQueryVariants, normalizeAnimeQuery } = require('./query-variants');
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -13,9 +14,9 @@ const USER_AGENT =
 const HTTP_TIMEOUT_MS = Number(process.env.SCRAPER_TIMEOUT_MS) || 10000;
 const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 48;
 const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
-const MAX_SEARCH_RENDERER_CALLS = Math.max(0, Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 3);
+const MAX_SEARCH_RENDERER_CALLS = Math.max(0, Number(process.env.MAX_SEARCH_RENDERER_CALLS ?? 3));
 const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
-const DEFAULT_SEARCH_BUDGET_MS = Math.max(8000, Number(process.env.SEARCH_BUDGET_MS) || 22000);
+const DEFAULT_SEARCH_BUDGET_MS = Math.max(8000, Number(process.env.SEARCH_BUDGET_MS) || 30000);
 
 const secureHttpsAgent = new https.Agent({ rejectUnauthorized: true });
 
@@ -187,18 +188,6 @@ function cleanTitle(rawTitle, pageUrl = '') {
     return pageUrl ? titleFromSlug(pageUrl) : 'Stream';
   }
   return cleaned;
-}
-
-function normalizeAnimeQuery(query) {
-  const raw = String(query || '').trim();
-  if (!raw) return '';
-  const cleaned = raw
-    .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/\b(?:s\d{1,2}e\d{1,3}|s\d{1,2}|season\s*\d{1,2}|ep\.?\s*\d{1,3}|episode\s*\d{1,3}|batch|mkv|hindi|english|tamil|malayalam|telugu|dubbed|subbed|dual\s*audio|multi\s*audio|web-?dl|bluray|hevc|x265|x264|4k|1080p|720p|480p)\b/gi, ' ')
-    .replace(/[^a-z0-9]+/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned || raw;
 }
 
 function isSvelteKitLoadingShell(html) {
@@ -502,26 +491,6 @@ function withTimeout(promise, ms, label = 'timeout') {
   let timer;
   const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label)), ms); });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-function buildQueryVariants(query, siteId = '') {
-  const raw = String(query || '').trim();
-  if (!raw) return [''];
-  const effectiveQuery = siteId === 'pikahd' ? normalizeAnimeQuery(raw) : raw;
-  const variants = [effectiveQuery];
-  if (raw !== effectiveQuery && !variants.includes(raw)) variants.push(raw);
-  const tokens = coreTokens(effectiveQuery);
-  if (tokens.length) {
-    const core = tokens.join(' ');
-    if (!variants.includes(core)) variants.push(core);
-    const joined = tokens.join('');
-    if (joined.length >= 3 && !variants.includes(joined)) variants.push(joined);
-    const hyphenated = tokens.join('-');
-    if (!variants.includes(hyphenated)) variants.push(hyphenated);
-    const longest = tokens.slice().sort((a, b) => b.length - a.length)[0];
-    if (longest && longest.length >= 3 && !variants.includes(longest)) variants.push(longest);
-  }
-  return variants.slice(0, 6);
 }
 
 const NO_RESULTS_MARKER_RE =
@@ -964,7 +933,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   const resolvedBase = await withTimeout(resolver.resolve(site), resolveTimeoutMs, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
   );
-  const maxBases = Math.max(1, Math.min(12, Number(process.env.MAX_SEARCH_BASES) || 8));
+  const maxBases = Math.max(1, Math.min(12, Number(process.env.MAX_SEARCH_BASES) || 12));
   const bases = [];
   const seenOrigins = new Set();
   for (const value of [resolvedBase, ...(site.seeds || [])]) {
@@ -988,31 +957,41 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
   const probes = [];
   let hadAnySearchHtml = false;
   let rendererCalls = 0;
-  const paths = [...(site.searchPaths || []),
+  // Prefer each provider's configured endpoints, then a short set of common
+  // CMS fallbacks. Keeping this bounded ensures compact-title retries are not
+  // starved by a large generic path list.
+  const configuredPaths = (site.searchPaths || []).slice(0, 4);
+  const fallbackPaths = [
     '/wp-json/wp/v2/search?search={q}&per_page=50',
-    '/wp-json/wp/v2/posts?search={q}&per_page=50',
-    '/?s={q}', '/search/{q}', '/feed/?s={q}']
-    .filter((path, index, all) => all.indexOf(path) === index);
+    '/?s={q}',
+    '/search/{q}',
+    '/feed/?s={q}',
+  ];
+  const paths = [...new Set([...configuredPaths, ...fallbackPaths])].slice(0, 6);
 
   const targets = [];
   if (effectiveQuery) {
     const variants = buildQueryVariants(effectiveQuery, site.id);
-    const perBaseCap = Math.max(3, Math.min(16, Number(process.env.SEARCH_PATH_CAP) || 6));
-    for (const baseUrl of bases) {
-      let addedForBase = 0;
-      for (const variant of variants) {
-        const qEncoded = encodeURIComponent(variant);
-        const qPlus = qEncoded.replace(/%20/g, '+');
+    const perBaseCap = Math.max(6, Math.min(24, Number(process.env.SEARCH_PATH_CAP) || 18));
+    const addedByBase = new Map(bases.map((baseUrl) => [baseUrl, 0]));
+    const seenTargets = new Set();
+
+    // Query variant first, then each provider mirror and configured endpoint.
+    // The compact spelling is always included early (Ray Gunn -> RayGunn),
+    // and the cap is large enough for every selected path across the small variant set.
+    for (const variant of variants) {
+      const qEncoded = encodeURIComponent(variant);
+      const qPlus = qEncoded.replace(/%20/g, '+');
+      for (const baseUrl of bases) {
         for (const pattern of paths) {
+          if ((addedByBase.get(baseUrl) || 0) >= perBaseCap) break;
           const encoded = pattern.includes('do=search') ? qPlus : qEncoded;
           const target = absoluteUrl(baseUrl, pattern.replace('{q}', encoded));
-          if (target && !targets.some((entry) => entry.target === target)) {
-            targets.push({ target, baseUrl, variant, isJsonFeed: /alt=json/i.test(pattern) });
-            addedForBase += 1;
-          }
-          if (addedForBase >= perBaseCap) break;
+          if (!target || seenTargets.has(target)) continue;
+          seenTargets.add(target);
+          targets.push({ target, baseUrl, variant, isJsonFeed: /alt=json/i.test(pattern) });
+          addedByBase.set(baseUrl, (addedByBase.get(baseUrl) || 0) + 1);
         }
-        if (addedForBase >= perBaseCap) break;
       }
     }
   } else {
@@ -1022,8 +1001,8 @@ async function searchSiteWithMeta(site, query = '', _depth = 0) {
     }
   }
 
-  const requestTimeoutMs = Math.max(2500, Math.min(8000, Number(process.env.SEARCH_REQUEST_TIMEOUT_MS) || 4500));
-  const concurrency = Math.max(2, Math.min(24, Number(process.env.SEARCH_CONCURRENCY) || 14));
+  const requestTimeoutMs = Math.max(2000, Math.min(7000, Number(process.env.SEARCH_REQUEST_TIMEOUT_MS) || 3500));
+  const concurrency = Math.max(2, Math.min(32, Number(process.env.SEARCH_CONCURRENCY) || 18));
   const rendererTargetIndexes = new Set();
   let renderSlots = MAX_SEARCH_RENDERER_CALLS;
   for (let i = 0; i < targets.length && renderSlots > 0; i += 1) {
@@ -1629,7 +1608,6 @@ async function extractStreams(pageUrl, site) {
 module.exports = {
   searchSite,
   searchSiteWithMeta,
-  extractStreams,
   clearCache,
   cleanTitle,
   decodeHtmlEntities,
@@ -1638,5 +1616,6 @@ module.exports = {
   fetchHtmlWithFallback,
   extractStructuredSearchEntries,
   extractCandidateCards,
+  buildQueryVariants,
   http,
 };

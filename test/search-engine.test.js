@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Search = require('../search-engine');
+const { buildQueryVariants } = require('../query-variants');
 
 test('matches joined title words: Ray Gunn vs RayGunn', () => {
   const result = Search.titleMatch({ title: 'RayGunn (2025) 1080p WEB-DL' }, 'Ray Gunn');
@@ -18,6 +19,7 @@ test('matches punctuation and accents consistently', () => {
 
 test('tolerates a small spelling error but rejects unrelated titles', () => {
   assert.equal(Search.titleMatch({ title: 'Stranger Things' }, 'Strnger Things').matched, true);
+  assert.equal(Search.titleMatch({ title: 'Ray Gunn' }, 'Ray Gunnn').matched, true);
   assert.equal(Search.titleMatch({ title: 'Raymond Gunnery' }, 'Ray Gunn').matched, false);
   assert.equal(Search.titleMatch({ title: 'Ray Gunners' }, 'Ray Gunn').matched, false);
   assert.equal(Search.titleMatch({ title: 'The Gunners' }, 'Ray Gunn').matched, false);
@@ -50,4 +52,11 @@ test('deduplicates duplicate provider cards but keeps different release years', 
     { title: 'Dune 1984', pageUrl: 'https://three.example/dune-1984' },
   ], 'Dune');
   assert.equal(rows.length, 2);
+});
+
+
+test('query variants include compact spellings without wasting a slot on case-only duplicates', () => {
+  const variants = buildQueryVariants('Ray Gunn');
+  assert(variants.some((value) => value.toLowerCase() === 'raygunn'));
+  assert.equal(new Set(variants.map((value) => value.toLowerCase())).size, variants.length);
 });

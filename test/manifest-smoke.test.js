@@ -10,6 +10,7 @@ test('server manifest advertises combined search catalogs and all configured sou
   const originalLoad = Module._load;
   const routes = new Map();
   const providerCalls = [];
+  const providerQueries = [];
   const app = {
     use() {},
     set() {},
@@ -23,6 +24,7 @@ test('server manifest advertises combined search catalogs and all configured sou
     searchSite: async () => [],
     searchSiteWithMeta: async (site, query) => {
       providerCalls.push(site.id);
+      providerQueries.push(query);
       if (site.id === 'movienation') throw new Error('mock provider outage');
       const results = {
         mallumv: [{ title: 'Ray Gunn 2025', pageUrl: 'https://mallumv.example/ray-gunn-2025' }],
@@ -62,13 +64,17 @@ test('server manifest advertises combined search catalogs and all configured sou
   const res = { setHeader() {}, json(value) { payload = value; } };
   await manifestHandler({ protocol: 'https', headers: {}, get: () => 'test.local' }, res);
 
-  assert.equal(payload.version, '4.8.1');
+  assert.equal(payload.version, '4.8.3');
   assert(payload.catalogs.some((c) => c.id === 'streamzy_global_movie' && c.type === 'movie'));
   assert(payload.catalogs.some((c) => c.id === 'streamzy_global_series' && c.type === 'series'));
   assert(payload.catalogs.find((c) => c.id === 'streamzy_global_movie').extraSupported.includes('search'));
+  assert(payload.catalogs.find((c) => c.id === 'streamzy_global_series').extraSupported.includes('search'));
+  assert.deepEqual(payload.resources, ['catalog', 'meta', 'stream']);
+  assert.deepEqual(payload.types, ['movie', 'series']);
   assert(!payload.catalogs.find((c) => c.id === 'scrape_mallumv').extraSupported.includes('search'), 'source catalogs must not duplicate global search requests');
   for (const id of ['mallumv', 'dvdplay', 'movienation', 'pikahd', 'katmoviehd']) {
     assert(payload.catalogs.some((c) => c.id.endsWith(id)), `missing catalog for ${id}`);
+  assert(payload.catalogs.some((c) => c.id === `scrape_${id}`), `missing movie catalog for ${id}`);
   }
 
   const globalCatalogHandler = routes.get('/catalog/:type/:id/:extra.json');
@@ -89,5 +95,21 @@ test('server manifest advertises combined search catalogs and all configured sou
   assert(providerCalls.includes('dvdplay'));
   assert(providerCalls.includes('movienation'), 'provider errors should be isolated, not skipped');
   assert(providerCalls.includes('katmoviehd'));
-  assert(!providerCalls.includes('pikahd'), 'anime-only source is excluded from movie search');
+  assert(providerCalls.includes('pikahd'), 'anime provider must also be searched for movie titles, including anime films');
+
+  await globalCatalogHandler({
+    params: { type: 'movie', id: 'streamzy_global_movie', extra: 'search=Law & Order' },
+    query: {},
+    originalUrl: '/catalog/movie/streamzy_global_movie/search=Law%20%26%20Order.json',
+    protocol: 'https',
+    headers: {},
+    get: () => 'test.local',
+  }, { json() {} });
+  assert(providerQueries.includes('Law & Order'), 'encoded ampersands must survive Stremio extra parsing');
+
+  const homeHandler = routes.get('/');
+  let homeHtml = '';
+  const homeRes = { type() { return this; }, send(value) { homeHtml = value; } };
+  await homeHandler({ protocol: 'https', headers: {}, get: () => 'test.local' }, homeRes);
+  assert.match(homeHtml, /stremio:\/\/test\.local\/manifest\.json/);
 });

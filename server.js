@@ -9,12 +9,11 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 
 const sites = require('./sites');
-const resolver = require('./resolver');
+const AuthorizedMedia = require('./authorized-media');
 const SearchEngine = require('./search-engine');
 const {
   searchSite,
   searchSiteWithMeta,
-  extractStreams,
   clearCache,
   cleanTitle,
   decodeHtmlEntities,
@@ -35,20 +34,13 @@ app.use((req, _res, next) => {
 });
 
 const PORT = Number(process.env.PORT) || 7000;
+const MEDIA_PAGE_TIMEOUT_MS = Math.max(3000, Number(process.env.MEDIA_PAGE_TIMEOUT_MS) || 10000);
 const siteById = Object.fromEntries(sites.map((s) => [s.id, s]));
 const USE_LOGO_AS_POSTER_FALLBACK = process.env.USE_LOGO_AS_POSTER_FALLBACK === '1';
-const IN_APP_ONLY = process.env.IN_APP_ONLY === '1';
-const ALLOW_ANY_PROXY_HOST = process.env.ALLOW_ANY_PROXY_HOST === '1';
-const EXTRA_PROXY_HOSTS = (process.env.EXTRA_PROXY_HOSTS || '')
+const EXTRA_PROXY_HOSTS = (process.env.ALLOWED_MEDIA_HOSTS || process.env.EXTRA_PROXY_HOSTS || '')
   .split(',')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
-
-const HAS_EXTERNAL_RENDERER = Boolean(
-  process.env.FLARESOLVERR_URL ||
-  process.env.BROWSERLESS_TOKEN ||
-  process.env.SCRAPINGBEE_API_KEY
-);
 
 const SITE_META = {
   mallumv: { name: 'MalluMV', description: 'Malayalam & regional releases from MalluMV — direct HTTPS streams.' },
@@ -108,17 +100,11 @@ function isSiteSkipped(site) {
   return Boolean(site?.disabled || site?.skipInSearch);
 }
 
-// Stremio exposes movie/series types; anime is a content category, not a
-// separate Stremio type. Keep anime-only providers out of movie catalogs.
+// Stremio has movie and series types; anime is a content category.
 function isAnimeOnlySite(site) {
   return Array.isArray(site?.types) && site.types.includes('anime');
 }
 
-function isAnimeMetadata(meta) {
-  const genres = Array.isArray(meta?.genres) ? meta.genres : [];
-  const haystack = `${genres.join(' ')} ${meta?.description || ''}`.toLowerCase();
-  return /\banime\b|\banimation\b/.test(haystack);
-}
 
 function buildManifest(baseUrl) {
   const localLogo = findLocalLogo();
@@ -129,24 +115,24 @@ function buildManifest(baseUrl) {
       type: 'movie',
       id: 'streamzy_global_movie',
       name: 'Streamzy Global Movies',
-      extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }],
+      extra: [{ name: 'search', isRequired: true }, { name: 'skip', isRequired: false }],
       extraSupported: ['search', 'skip'],
     },
     {
       type: 'series',
       id: 'streamzy_global_series',
       name: 'Streamzy Global Series & Anime',
-      extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }],
+      extra: [{ name: 'search', isRequired: true }, { name: 'skip', isRequired: false }],
       extraSupported: ['search', 'skip'],
     },
   ];
   for (const s of sites) {
     if (isSiteSkipped(s)) continue;
     const siteName = getSiteName(s);
-    if (!isAnimeOnlySite(s)) catalogs.push({
+    catalogs.push({
       type: 'movie',
       id: `scrape_${s.id}`,
-      name: siteName,
+      name: isAnimeOnlySite(s) ? `${siteName} Anime Movies` : siteName,
       // Per-source catalogs remain browseable; search is centralized in the
       // combined catalogs below to avoid duplicated Stremio search cards.
       extra: [{ name: 'skip', isRequired: false }],
@@ -171,7 +157,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.8.1',
+    version: '4.8.3',
     name: 'Streamzy Streams',
     description: 'Global title search across configured movie, series and anime metadata catalogs.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -195,9 +181,20 @@ app.get('/logo.png', (_req, res) => {
 
 app.get('/manifest.json', (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=3600');
+  // Prevent Stremio or an intermediary from retaining an old manifest across deployments.
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   res.json(buildManifest(getBaseUrl(req)));
 });
+
+function withTimeout(promise, ms, label = 'timeout') {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), Math.max(1, Number(ms) || 1));
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
 
 function qualityRank(q) {
   const map = { '4K': 60, '1440p': 50, '1080p': 40, '720p': 30, HD: 25, '480p': 20, SD: 15, '360p': 10, AUTO: 5 };
@@ -219,21 +216,19 @@ function sortStreams(streams) {
   });
 }
 
-function parseExtra(extraStr) {
-  const out = {};
-  if (!extraStr) return out;
-  for (const part of extraStr.split('&')) {
-    if (!part) continue;
-    const eq = part.indexOf('=');
-    if (eq === -1) out[part] = '';
-    else {
-      const k = part.slice(0, eq);
-      let v = part.slice(eq + 1);
-      try { v = decodeURIComponent(v); } catch (_) {}
-      out[k] = v;
-    }
+function catalogExtrasFromRequest(req) {
+  const pathExtra = {};
+  // Express decodes route params before exposing them. Parse the original URL
+  // segment first so encoded ampersands in titles (for example "Law & Order")
+  // remain part of the search value instead of becoming new parameters.
+  const rawPath = String(req.originalUrl || '').split('?')[0];
+  const segments = rawPath.split('/');
+  const rawSegment = segments.length >= 5 ? segments[4].replace(/\.json$/i, '') : '';
+  const rawExtra = rawSegment || req.params?.extra || '';
+  for (const [key, value] of new URLSearchParams(String(rawExtra).replace(/^\?/, ''))) {
+    pathExtra[key] = value;
   }
-  return out;
+  return { ...pathExtra, ...(req.query || {}) };
 }
 
 function sanitizePoster(poster, baseUrl, logoUrl) {
@@ -258,14 +253,17 @@ function looksLikeSeries(item) {
 }
 
 async function searchAllConfiguredSites(query, type) {
-  const active = sites.filter((site) => !isSiteSkipped(site) && !(type === 'movie' && isAnimeOnlySite(site)));
+  // Query every configured provider for both Stremio media types. Anime films
+  // are movies too; PikaHD is not excluded from movie search.
+  const active = sites.filter((site) => !isSiteSkipped(site));
   const outcomes = await Promise.allSettled(active.map(async (site) => {
     const startedAt = Date.now();
-    const result = await withTimeout(searchSiteWithMeta(site, query), 27500);
-    const ranked = SearchEngine.dedupeCandidates(result.items || [], query)
-      // Provider indexes often omit content-type metadata. Keep all relevant
-      // matches in the series catalog rather than hiding untagged series titles.
-      .filter((entry) => type === 'series' ? true : !looksLikeSeries(entry.candidate));
+    const result = await withTimeout(searchSiteWithMeta(site, query), 35000);
+    // Provider indexes frequently omit trustworthy movie/series metadata.
+    // Do not discard a matching title based on words such as "series" or
+    // "season" in its release title. Both Stremio catalogs can surface the
+    // same match; the IMDb stream route still uses the requested media type.
+    const ranked = SearchEngine.dedupeCandidates(result.items || [], query);
     const probes = Array.isArray(result.debug?.probes) ? result.debug.probes : [];
     const failedRequests = probes.filter((probe) => probe.error || (probe.htmlLen === 0 && probe.reason)).length;
     return {
@@ -326,7 +324,7 @@ async function catalogHandler(req, res) {
     const type = req.params.type;
     if (type !== 'movie' && type !== 'series') return res.json({ metas: [] });
 
-    const extra = { ...parseExtra(req.params.extra), ...req.query };
+    const extra = catalogExtrasFromRequest(req);
     const query = typeof extra.search === 'string' ? extra.search.trim() : '';
     const skip = Math.max(0, parseInt(extra.skip, 10) || 0);
     const baseUrl = getBaseUrl(req);
@@ -355,7 +353,7 @@ async function catalogHandler(req, res) {
     const rawCatId = req.params.id.replace(/^scrape_(series_)?/, '');
     const site = siteById[rawCatId];
     if (!site) return res.json({ metas: [] });
-    if (isSiteSkipped(site) || (isAnimeOnlySite(site) && type !== 'series')) return res.json({ metas: [], cacheMaxAge: 120 });
+    if (isSiteSkipped(site)) return res.json({ metas: [], cacheMaxAge: 120 });
 
     const rawItems = await searchSite(site, query);
     const rankedItems = query ? SearchEngine.dedupeCandidates(rawItems, query).map((entry) => entry.candidate) : rawItems;
@@ -394,9 +392,10 @@ app.get('/meta/:type/:id.json', async (req, res) => {
 
     const sep = raw.indexOf(':');
     const site = siteById[raw.slice(0, sep)];
-    if (!site || (isAnimeOnlySite(site) && type !== 'series')) return res.json({ meta: null });
+    if (!site) return res.json({ meta: null });
 
     const pageUrl = Buffer.from(raw.slice(sep + 1), 'base64url').toString('utf8');
+    if (!AuthorizedMedia.isAllowedProviderPage(pageUrl, site)) return res.json({ meta: null });
     const baseUrl = getBaseUrl(req);
     const logoUrl = findLocalLogo() ? `${baseUrl}/logo.png` : undefined;
 
@@ -471,16 +470,6 @@ function scoreCandidates(items, query) {
   });
 }
 
-const _dynamicAllowedHosts = new Set();
-function recordHosts(hosts) {
-  for (const h of hosts || []) if (h) _dynamicAllowedHosts.add(String(h).toLowerCase());
-}
-
-function withTimeout(promise, ms) {
-  let timer;
-  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 const _siteCircuit = new Map();
 const DISABLE_CIRCUIT_BREAKER = process.env.DISABLE_CIRCUIT_BREAKER === '1';
@@ -513,13 +502,6 @@ function recordSiteSuccess(siteId) {
   _siteCircuit.delete(siteId);
 }
 
-function classifyStreamKind(stream) {
-  const label = `${stream?.name || ''} ${stream?.title || ''}`.toUpperCase();
-  if (/\bEXT\b/.test(label) || (stream?.externalUrl && !stream?.url)) return 'EXT';
-  if (/\bRESOLVE\b/.test(label)) return 'RESOLVE';
-  if (/\bPROXY\b/.test(label)) return 'PROXY';
-  return 'DIRECT';
-}
 
 function normalizeStreamTargetKey(rawUrl) {
   try {
@@ -535,134 +517,102 @@ function normalizeStreamTargetKey(rawUrl) {
   }
 }
 
-function curateStreams(
-  streams,
-  {
-    maxExternalPerSite = Number(process.env.MAX_EXTERNAL_PER_SITE) || 250,
-    maxTotal = Number(process.env.MAX_TOTAL_STREAMS) || 1000,
-  } = {}
-) {
-  const normalized = (streams || []).map((s) => ({
-    ...s,
-    title: decodeHtmlEntities(s.title || ''),
-    name: decodeHtmlEntities(s.name || ''),
+function curateStreams(streams, { maxTotal = Number(process.env.MAX_TOTAL_STREAMS) || 1000 } = {}) {
+  const normalized = (streams || []).filter((stream) =>
+    stream && AuthorizedMedia.isDirectMediaUrl(stream.url) && !isBlockedUrl(stream.url)
+  ).map((stream) => ({
+    ...stream,
+    title: decodeHtmlEntities(stream.title || ''),
+    name: decodeHtmlEntities(stream.name || ''),
   }));
-
-  const hasPlayableDirectOrProxy = normalized.some((s) => {
-    const kind = classifyStreamKind(s);
-    return (kind === 'DIRECT' || kind === 'PROXY') && Boolean(s?.url);
-  });
 
   const deduped = [];
   const seen = new Set();
-  const perReleaseKind = new Map();
-
-  for (const s of normalized) {
-    const target = s.url || s.externalUrl || '';
-    if (!target || isBlockedUrl(target) || /\/sliderr?\//i.test(target)) continue;
-
-    const kind = classifyStreamKind(s);
-    if (hasPlayableDirectOrProxy && (kind === 'EXT' || kind === 'RESOLVE')) continue;
-
-    const key = `${s.sourceSite || ''}|${kind}|${normalizeStreamTargetKey(target)}`;
+  for (const stream of sortStreams(normalized)) {
+    const key = `${stream.sourceSite || ''}|${normalizeStreamTargetKey(stream.url)}`;
     if (seen.has(key)) continue;
-
-    const releaseLine = (s.releaseTitle || s.title || '').split('\n')[0].trim();
-    const relKey = `${s.sourceSite || ''}|${kind}|${s.quality || 'AUTO'}|${releaseLine}`;
-    if ((perReleaseKind.get(relKey) || 0) >= 1) continue;
-    perReleaseKind.set(relKey, (perReleaseKind.get(relKey) || 0) + 1);
-
     seen.add(key);
-    deduped.push(s);
+    deduped.push(stream);
+    if (deduped.length >= maxTotal) break;
+  }
+  return deduped;
+}
+
+async function extractAuthorizedStreamsFromPage(pageUrl, site, releaseTitle = '') {
+  if (!AuthorizedMedia.isAllowedProviderPage(pageUrl, site)) {
+    throw new Error('Provider page host is not configured for this source');
+  }
+  const { html, finalUrl, reason } = await fetchHtmlWithFallback(pageUrl, {
+    renderJs: false,
+    allowRenderer: false,
+    timeoutMs: MEDIA_PAGE_TIMEOUT_MS,
+  });
+  if (!html) return { streams: [], reason: reason || 'empty-page' };
+  const resolvedPage = finalUrl || pageUrl;
+  if (!AuthorizedMedia.isAllowedProviderPage(resolvedPage, site)) {
+    throw new Error('Provider redirected outside its configured page domains');
   }
 
-  const bySite = new Map();
-  for (const s of deduped) {
-    const key = s.sourceSite || 'Streamzy';
-    if (!bySite.has(key)) bySite.set(key, []);
-    bySite.get(key).push(s);
-  }
-
-  const buckets = [];
-  for (const [, list] of bySite.entries()) {
-    const directs = sortStreams(list.filter((x) => x.url));
-    const externals = sortStreams(list.filter((x) => !x.url && x.externalUrl)).slice(0, maxExternalPerSite);
-    buckets.push([...directs, ...externals]);
-  }
-
-  const curated = [];
-  let idx = 0;
-  let added = true;
-  while (added && curated.length < maxTotal) {
-    added = false;
-    for (const b of buckets) {
-      if (idx < b.length && curated.length < maxTotal) {
-        curated.push(b[idx]);
-        added = true;
-      }
-    }
-    idx += 1;
-  }
-  return curated;
+  const urls = AuthorizedMedia.extractDirectMediaUrls(html, resolvedPage, site);
+  const streams = urls.map((url) => {
+    let host = '';
+    try { host = new URL(url).hostname; } catch (_) {}
+    const quality = (url.match(/(?:^|[._-])(2160p|4k|1440p|1080p|720p|480p|360p)(?:[._-]|$)/i) || [])[1]?.toUpperCase() || 'AUTO';
+    return {
+      url,
+      host,
+      quality,
+      releaseTitle: releaseTitle || cleanTitle('', resolvedPage),
+      sourceSite: getSiteName(site),
+    };
+  });
+  return { streams, reason: streams.length ? 'direct-media-found' : 'no-authorized-direct-media-url' };
 }
 
 async function extractAcrossSites(sourceSite, pageUrl) {
   const out = [];
-  const sourceLabel = getSiteName(sourceSite);
   const query = titleQueryFromUrl(pageUrl);
 
-  try {
-    const { streams, responseHosts } = await withTimeout(extractStreams(pageUrl, sourceSite), 35000);
-    recordHosts(responseHosts);
-    streams.forEach((s) => {
-      const label = s.sourceSite || sourceLabel;
-      if (query && s.releaseTitle && !titleMatchesTarget(s.releaseTitle, query)) return;
-      out.push({ ...s, sourceSite: label });
-    });
-    if (streams.length) recordSiteSuccess(sourceSite.id);
-  } catch (err) {
-    console.error('[cross] source', sourceSite.id, err.message);
-    recordSiteFailure(sourceSite.id);
-  }
+  const extractOne = async (site, candidateUrl, title) => {
+    if (isSiteCoolingDown(site.id)) return;
+    try {
+      const result = await withTimeout(
+        extractAuthorizedStreamsFromPage(candidateUrl, site, title),
+        MEDIA_PAGE_TIMEOUT_MS + 1500
+      );
+      for (const stream of result.streams) {
+        if (query && !titleMatchesTarget(stream.releaseTitle || title || '', query)) continue;
+        out.push(stream);
+      }
+      if (result.streams.length) recordSiteSuccess(site.id);
+    } catch (err) {
+      console.warn(`[media] ${site.id}: ${err.message}`);
+      recordSiteFailure(site.id);
+    }
+  };
 
+  await extractOne(sourceSite, pageUrl, cleanTitle('', pageUrl));
+
+  // Cross-source discovery is isolated per site. Only direct media URLs from
+  // configured provider pages / explicitly approved media hosts are surfaced.
   if (query) {
-    const others = sites.filter((s) => {
-      if (s.id === sourceSite.id || isSiteSkipped(s)) return false;
-      if (s.id === 'mallumv') return true;
-      return HAS_EXTERNAL_RENDERER;
-    });
-    await Promise.allSettled(
-      others.map(async (other) => {
-        if (isSiteCoolingDown(other.id)) {
-          console.log('[cross] circuit-skip', other.id);
-          return;
-        }
-        try {
-          const items = await withTimeout(searchSite(other, query), 12000);
-          const matches = scoreCandidates(items, query).slice(0, 2);
-          for (const match of matches) {
-            const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 24000);
-            recordHosts(responseHosts);
-            streams.forEach((s) => {
-              const titleToCheck = s.releaseTitle || match.title || '';
-              if (!titleMatchesTarget(titleToCheck, query)) return;
-              out.push({ ...s, sourceSite: getSiteName(other) });
-            });
-          }
-          if (matches.length) recordSiteSuccess(other.id);
-        } catch (err) {
-          console.error('[cross] other', other.id, err.message);
-          recordSiteFailure(other.id);
-        }
-      })
-    );
+    const others = sites.filter((site) => site.id !== sourceSite.id && !isSiteSkipped(site));
+    await Promise.allSettled(others.map(async (site) => {
+      try {
+        const { items } = await withTimeout(searchSite(site, query), 30000);
+        const matches = scoreCandidates(items, query).slice(0, 3);
+        await Promise.allSettled(matches.map((match) => extractOne(site, match.pageUrl, match.title)));
+      } catch (err) {
+        console.warn(`[media-search] ${site.id}: ${err.message}`);
+        recordSiteFailure(site.id);
+      }
+    }));
   }
 
   const seen = new Set();
-  return out.filter((s) => {
-    const target = s.url || s.externalUrl || '';
-    if (!target || isBlockedUrl(target) || /\/sliderr?\//i.test(target)) return false;
-    const key = `${s.sourceSite || ''}|${s.mirrorLabel || ''}|${normalizeStreamTargetKey(target)}`;
+  return out.filter((stream) => {
+    if (!stream.url || !AuthorizedMedia.isDirectMediaUrl(stream.url) || isBlockedUrl(stream.url)) return false;
+    const key = `${stream.sourceSite}|${normalizeStreamTargetKey(stream.url)}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -694,8 +644,10 @@ async function extractFromImdbId(rawId, type) {
 
     const title = meta.name;
     const year = meta.year || String(meta.releaseInfo || '').slice(0, 4);
-    const animeMeta = isAnimeMetadata(meta);
-    const activeSites = sites.filter((s) => !isSiteSkipped(s) && (!isAnimeOnlySite(s) || animeMeta));
+    // Keep all configured sources in the cross-provider pass. An anime title
+    // may be classified as movie or series by Cinemeta and should not silently
+    // remove PikaHD (or another configured source) from the search.
+    const activeSites = sites.filter((s) => !isSiteSkipped(s));
     console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', `across ${activeSites.length} sites`);
 
     const out = [];
@@ -710,7 +662,7 @@ async function extractFromImdbId(rawId, type) {
           const seenPages = new Set();
 
           const collectForQuery = async (q) => {
-            const items = await withTimeout(searchSite(site, q), 11000);
+            const items = await withTimeout(searchSite(site, q), 32000);
             for (const m of scoreCandidates(items, title)) {
               if (!seenPages.has(m.pageUrl)) {
                 seenPages.add(m.pageUrl);
@@ -735,8 +687,10 @@ async function extractFromImdbId(rawId, type) {
           const siteStreams = [];
           await Promise.allSettled(
             candidates.slice(0, 4).map(async (match) => {
-              const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
-              recordHosts(responseHosts);
+              const { streams } = await withTimeout(
+                extractAuthorizedStreamsFromPage(match.pageUrl, site, match.title || title),
+                MEDIA_PAGE_TIMEOUT_MS + 1500
+              );
               for (const s of streams) {
                 const candidateLabel = s.releaseTitle || match.title || '';
                 if (!titleMatchesTarget(candidateLabel, title)) continue;
@@ -753,14 +707,7 @@ async function extractFromImdbId(rawId, type) {
             })
           );
 
-          const hasDirect = siteStreams.some((s) => s.url && isPlayableMediaUrl(s.url));
-          for (const s of siteStreams) {
-            if (!hasDirect && !s.url && s.externalUrl) {
-              out.push({ ...s, _allowExternalFallback: true });
-            } else {
-              out.push(s);
-            }
-          }
+          out.push(...siteStreams.filter((stream) => isPlayableMediaUrl(stream.url)));
           recordSiteSuccess(site.id);
         } catch (err) {
           console.error('[imdb]', site.id, err.message);
@@ -776,166 +723,49 @@ async function extractFromImdbId(rawId, type) {
 }
 
 function isPlayableMediaUrl(u) {
-  if (!u || typeof u !== 'string' || isBlockedUrl(u)) return false;
-  if (/^https?:\/\/[^/]*drive\.google\.com\/file\/d\//i.test(u)) return false;
-  if (/^https?:\/\/(www\.)?gofile\.io\/d\//i.test(u)) return false;
-  if (/hubcloud\.[^/]+\/video\//i.test(u)) return false;
-  return (
-    /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd)(\?|$)/i.test(u) ||
-    /\/api\/file\/|googleusercontent\.com|\/stream|\/download|workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(u)
-  );
+  return AuthorizedMedia.isDirectMediaUrl(u) && !isBlockedUrl(u);
 }
 
-function isHtmlLandingPage(u) {
-  return (
-    /\/file\/[a-zA-Z0-9_-]+/i.test(u) ||
-    /^https?:\/\/(www\.)?gofile\.io\/d\//i.test(u) ||
-    /^https?:\/\/[^/]*drive\.google\.com\/file\/d\//i.test(u)
-  );
+
+function buildStreamObjects(stream, baseUrl) {
+  if (!stream?.url || !isPlayableMediaUrl(stream.url)) return [];
+  const sourceName = stream.sourceSite || 'Streamzy';
+  const quality = stream.quality || 'AUTO';
+  const title = cleanTitle(stream.releaseTitle || sourceName, '');
+  const tags = [stream.codecTag, stream.audioTag, stream.langs, stream.size].filter(Boolean);
+  const details = tags.join(' • ');
+  const bingeGroup = `streamzy-${sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${quality.toLowerCase()}`;
+  let host = '';
+  try { host = new URL(stream.url).hostname; } catch (_) {}
+  const filename = (() => {
+    try {
+      const part = decodeURIComponent(new URL(stream.url).pathname.split('/').pop() || '');
+      return /\.(?:m3u8|mp4|mkv|webm|m4v|mov|mpd)$/i.test(part) ? part : undefined;
+    } catch (_) { return undefined; }
+  })();
+  const hints = {
+    notWebReady: true,
+    bingeGroup,
+    ...(filename ? { filename } : {}),
+    proxyHeaders: { request: { 'User-Agent': USER_AGENT, ...(host ? { Referer: `https://${host}/` } : {}) } },
+  };
+  const direct = {
+    name: `${sourceName} • ${quality}`,
+    title: `${title}${details ? `\n${details}` : ''}\nDirect media`,
+    url: stream.url,
+    behaviorHints: hints,
+  };
+  const proxied = {
+    name: `${sourceName} PROXY • ${quality}`,
+    title: `${title}${details ? `\n${details}` : ''}\nHTTPS proxy (Range / HLS)`,
+    url: `${baseUrl}/proxy?url=${encodeURIComponent(stream.url)}`,
+    behaviorHints: hints,
+  };
+  return /\.m3u8(?:$|[?#])/i.test(stream.url) ? [proxied, direct] : [direct, proxied];
 }
 
-function buildStreamObjects(s, baseUrl) {
-  const sourceName = s.sourceSite || 'Streamzy';
-  const q = s.quality || 'AUTO';
-  const tags = [
-    s.cbfc, s.sourceTag, s.hdrTag, s.codecTag,
-    s.untouched ? 'UNTOUCHED' : '', s.audioTag,
-    s.multiLang ? 'MULTI LANG' : '', s.langs ? `[${s.langs}]` : '',
-    s.hasEsub ? 'ESub' : '', s.size || '', s.host,
-  ].filter(Boolean);
-
-  const header = cleanTitle(s.releaseTitle || sourceName, '');
-  const detailLine = tags.join(' • ');
-  const bingeGroup = `streamzy-${sourceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${q.toLowerCase()}`;
-  const rawUrl = s.url || s.externalUrl || '';
-
-  if (s.url && isPlayableMediaUrl(s.url)) {
-    const isHls = /\.m3u8/i.test(s.url);
-    const isMkv = /\.mkv/i.test(s.url);
-    let host = '';
-    try { host = new URL(s.url).hostname; } catch (_) {}
-
-    const noRefererHosts = /pixeldrain\.(com|dev)|googleusercontent\.com|drive\.google\.com|workers\.dev/i;
-    const needsReferer = !noRefererHosts.test(host);
-    const filename = (() => {
-      try {
-        const seg = decodeURIComponent(new URL(s.url).pathname.split('/').pop() || '');
-        return /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)$/i.test(seg) ? seg : undefined;
-      } catch (_) {
-        return undefined;
-      }
-    })();
-
-    const directStream = {
-      name: `${sourceName} • ${q}`,
-      title: `${header}\n${detailLine}\nDirect HTTPS`,
-      url: s.url,
-      behaviorHints: {
-        notWebReady: true,
-        bingeGroup,
-        ...(filename ? { filename } : {}),
-        proxyHeaders: {
-          request: {
-            'User-Agent': USER_AGENT,
-            ...(needsReferer && host ? { Referer: `https://${host}/` } : {}),
-          },
-        },
-      },
-    };
-    const proxyStream = {
-      name: `${sourceName} PROXY • ${q}`,
-      title: `${header}\n${detailLine}\nProxy (Range + playlist support)`,
-      url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
-      behaviorHints: {
-        notWebReady: true,
-        bingeGroup,
-        ...(filename ? { filename } : {}),
-        proxyHeaders: {
-          request: {
-            'User-Agent': USER_AGENT,
-            ...(host ? { Referer: `https://${host}/` } : {}),
-          },
-        },
-      },
-    };
-    // HLS manifests often need their relative segments and key URIs rewritten
-    // through the addon proxy, so prefer that entry while keeping direct fallback.
-    return isHls ? [proxyStream, directStream] : [directStream, proxyStream];
-  }
-
-  if (!rawUrl || isBlockedUrl(rawUrl)) return [];
-
-  if (IN_APP_ONLY && !s._allowExternalFallback) {
-    if (isHtmlLandingPage(rawUrl)) return [];
-    return [
-      {
-        name: `${sourceName} HTTP • ${q}`,
-        title: `${header}\n${detailLine}\nHTTP stream mirror`,
-        url: `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
-        behaviorHints: { notWebReady: true, bingeGroup },
-      },
-    ];
-  }
-
-  const resolveUrl = `${baseUrl}/resolve?u=${encodeURIComponent(rawUrl)}`;
-  const out = [
-    {
-      name: `${sourceName} EXT • ${q}`,
-      title: `${header}\n${detailLine}\nExternal download`,
-      externalUrl: rawUrl,
-      behaviorHints: { notWebReady: true, bingeGroup },
-    },
-  ];
-  if (!isHtmlLandingPage(rawUrl)) {
-    out.push({
-      name: `${sourceName} RESOLVE • ${q}`,
-      title: `${header}\n${detailLine}\nHTTP unwrap on click`,
-      url: resolveUrl,
-      behaviorHints: { notWebReady: true, bingeGroup },
-    });
-  }
-  return out;
-}
-
-app.get('/resolve', async (req, res) => {
-  const target = req.query.u;
-  if (!target || typeof target !== 'string' || isBlockedUrl(target)) {
-    return res.status(400).send('Invalid url');
-  }
-  let u;
-  try { u = new URL(target); } catch (_) { return res.status(400).send('Invalid url'); }
-  if (isPrivateOrLocalHost(u.hostname)) return res.status(403).send('Private host blocked');
-
-  try {
-    const responseHosts = new Set();
-    const pseudoSite = sites[0] || { id: 'streamzy', name: 'Streamzy' };
-    const { html, finalUrl } = await fetchHtmlWithFallback(target, { renderJs: false, allowRenderer: false });
-    if (finalUrl && !isBlockedUrl(finalUrl) && /\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)(\?|#|$)/i.test(finalUrl)) {
-      return res.redirect(302, finalUrl);
-    }
-    const $ = cheerio.load(String(html || ''));
-    const candidates = [];
-    $('a[href], iframe[src], source[src], video[src]').each((_, el) => {
-      const href = $(el).attr('href') || $(el).attr('src') || '';
-      if (!href) return;
-      try {
-        const abs = new URL(href, finalUrl || target).toString();
-        if (!isBlockedUrl(abs)) candidates.push(abs);
-      } catch (_) {}
-    });
-    for (const cand of candidates) {
-      if (/\.(m3u8|mp4|mkv|webm|m4v|mov|mpd|avi)(\?|#|$)/i.test(cand) || /workers\.dev|pixeldrain\.(dev|com)\/api\/file/i.test(cand)) {
-        return res.redirect(302, cand);
-      }
-    }
-    const extracted = await extractStreams(finalUrl || target, pseudoSite);
-    recordHosts(extracted?.responseHosts || responseHosts);
-    const direct = (extracted?.streams || []).find((st) => st.url && isPlayableMediaUrl(st.url));
-    if (direct?.url) return res.redirect(302, direct.url);
-    return res.status(422).type('text/plain').send('No direct media URL was detected. The supplied page is not a playable stream.');
-  } catch (_) {
-    return res.status(502).type('text/plain').send('Media resolution failed.');
-  }
+app.get('/resolve', (_req, res) => {
+  res.status(410).type('text/plain').send('Legacy landing-page resolver is disabled. Provide a direct media URL from an authorized source.');
 });
 
 app.get('/stream/:type/:id.json', async (req, res) => {
@@ -955,8 +785,9 @@ app.get('/stream/:type/:id.json', async (req, res) => {
       const baseId = parts.length >= 2 ? `${parts[0]}:${parts[1]}` : raw;
       const sep = baseId.indexOf(':');
       const site = siteById[baseId.slice(0, sep)];
-      if (!site || (isAnimeOnlySite(site) && type !== 'series')) return res.json({ streams: [] });
+      if (!site) return res.json({ streams: [] });
       const pageUrl = Buffer.from(baseId.slice(sep + 1), 'base64url').toString('utf8');
+      if (!AuthorizedMedia.isAllowedProviderPage(pageUrl, site)) return res.json({ streams: [] });
       extracted = await extractAcrossSites(site, pageUrl);
     }
 
@@ -971,43 +802,30 @@ app.get('/stream/:type/:id.json', async (req, res) => {
 });
 
 function isPrivateOrLocalHost(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    h === 'localhost' ||
-    h === '127.0.0.1' ||
-    h === '0.0.0.0' ||
-    h === '::1' ||
-    /^10\./.test(h) ||
-    /^192\.168\./.test(h) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
-  );
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '::' || host === '0.0.0.0') return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = ipv4.slice(1).map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  return /^(?:fc|fd|fe80):/i.test(host);
 }
 
 let _allowedCache = { t: 0, set: new Set() };
 async function getAllowedHosts() {
   const now = Date.now();
-  if (now - _allowedCache.t < 60 * 1000) {
-    return new Set([..._allowedCache.set, ..._dynamicAllowedHosts, ...EXTRA_PROXY_HOSTS]);
-  }
-  const set = new Set([
-    'archive.org', 'pixeldrain.com', 'pixeldrain.dev',
-    'hubcloud.one', 'hubcloud.cx', 'hubcloud.ink', 'hubcloud.dad', 'hubcloud.mov',
-    'hubcloud.xyz', 'hubcloud.club', 'hubcloud.day', 'hubcloud.fans',
-    'gamerxyt.com', 'gdflix.dev', 'gdflix.dad', 'gdflix.io', 'new12.gdflix.io', 'gdflix.vip',
-    'vikingfile.com', 'gadgetsweb.xyz',
-    'drive.google.com', 'drive.usercontent.google.com', 'video-downloads.googleusercontent.com',
-    'workers.dev', 'r2.dev',
-    'kmhd.net', 'links.kmhd.me', 'movienation.mom', 'www.movienation.top', 'movienation.top',
-  ]);
+  if (now - _allowedCache.t < 60 * 1000) return new Set(_allowedCache.set);
+  const allowed = new Set(EXTRA_PROXY_HOSTS);
   for (const site of sites) {
     for (const seed of site.seeds || []) {
-      try { set.add(new URL(seed).hostname); } catch (_) {}
+      try { allowed.add(new URL(seed).hostname.toLowerCase()); } catch (_) {}
     }
-    for (const h of site.embedHosts || []) set.add(h.toLowerCase());
-    try { set.add(new URL(await resolver.resolve(site)).hostname); } catch (_) {}
+    for (const host of AuthorizedMedia.configuredMediaHosts(site)) allowed.add(host);
   }
-  _allowedCache = { t: now, set };
-  return new Set([...set, ..._dynamicAllowedHosts, ...EXTRA_PROXY_HOSTS]);
+  _allowedCache = { t: now, set: allowed };
+  return new Set(allowed);
 }
 
 function hostMatches(hostname, allowedSet) {
@@ -1060,7 +878,7 @@ app.get('/proxy', async (req, res) => {
   if (!['http:', 'https:'].includes(u.protocol) || isPrivateOrLocalHost(u.hostname)) return res.status(403).send('Host blocked');
 
   const allowed = await getAllowedHosts();
-  if (!ALLOW_ANY_PROXY_HOST && !hostMatches(u.hostname, allowed)) return res.status(403).send(`Host not allowed: ${u.hostname}`);
+  if (!hostMatches(u.hostname, allowed)) return res.status(403).send(`Host not allowed: ${u.hostname}`);
 
   let upstream;
   try {
@@ -1077,6 +895,13 @@ app.get('/proxy', async (req, res) => {
     });
 
     const contentType = String(upstream.headers?.['content-type'] || '').toLowerCase();
+    const finalUrl = upstream.request?.res?.responseUrl || upstream.request?._redirectable?._currentUrl || target;
+    let finalHost = '';
+    try { finalHost = new URL(finalUrl).hostname; } catch (_) {}
+    if (!finalHost || isPrivateOrLocalHost(finalHost) || !hostMatches(finalHost, allowed)) {
+      upstream.data.destroy();
+      return res.status(403).type('text/plain').send('Upstream redirect host is not approved.');
+    }
     const looksLikePlaylist = /mpegurl|vnd\.apple\.mpegurl/i.test(contentType) || /\.m3u8(?:\?|#|$)/i.test(u.pathname);
     if (upstream.status >= 400) {
       for (const h of ['content-type', 'retry-after']) if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
@@ -1088,7 +913,7 @@ app.get('/proxy', async (req, res) => {
     if (looksLikePlaylist) {
       const playlist = await readStreamLimited(upstream.data);
       if (!/^\s*#EXTM3U/m.test(playlist)) return res.status(502).type('text/plain').send('Upstream did not return a valid HLS playlist.');
-      const rewritten = rewriteHlsPlaylist(playlist, target, getBaseUrl(req), allowed);
+      const rewritten = rewriteHlsPlaylist(playlist, finalUrl, getBaseUrl(req), allowed);
       res.status(upstream.status);
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
@@ -1101,6 +926,12 @@ app.get('/proxy', async (req, res) => {
     if (/text\/html|application\/xhtml\+xml/i.test(contentType)) {
       upstream.data.destroy();
       return res.status(415).type('text/plain').send('The upstream returned an HTML page, not a playable media stream.');
+    }
+    const mediaTypeAllowed = /^(?:video\/|audio\/|application\/(?:octet-stream|mp4|dash\+xml|vnd\.apple\.mpegurl)|binary\/octet-stream)/i.test(contentType);
+    const directMediaPath = AuthorizedMedia.isDirectMediaUrl(target);
+    if (!mediaTypeAllowed && !directMediaPath) {
+      upstream.data.destroy();
+      return res.status(415).type('text/plain').send('The upstream response is not a supported media type.');
     }
 
     res.status(upstream.status);
@@ -1126,49 +957,17 @@ app.get('/proxy', async (req, res) => {
   }
 });
 
-app.get('/debug/links', async (req, res) => {
+app.get('/debug/media', async (req, res) => {
   const site = siteById[req.query.site];
   const pageUrl = req.query.url;
   if (!site || !pageUrl) return res.status(400).json({ error: 'site and url required' });
+  if (!AuthorizedMedia.isAllowedProviderPage(pageUrl, site)) return res.status(403).json({ error: 'provider page host not configured' });
   try {
-    const { html, finalUrl, reason, rendererUsed } = await fetchHtmlWithFallback(pageUrl, {
-      renderJs: site.id === 'katmoviehd' || req.query.js === '1',
-      allowRenderer: true,
-    });
-    const $ = cheerio.load(String(html || ''));
-    const links = [];
-    $('a[href]').each((_, el) => {
-      const href = $(el).attr('href');
-      const text = $(el).text().replace(/\s+/g, ' ').trim();
-      if (
-        href &&
-        !isBlockedUrl(href) &&
-        (text || /download|drive|gofile|hubcloud|gdflix|vikingfile|mirror|stream|watch|internal|pixeldrain|kmhd/i.test(href))
-      ) {
-        links.push({ text: text.slice(0, 120), href });
-      }
-    });
-    const iframeSrcs = [];
-    $('iframe[src], embed[src], object[data]').each((_, el) => {
-      const src = $(el).attr('src') || $(el).attr('data') || '';
-      if (src) iframeSrcs.push(src);
-    });
-    const scriptCount = $('script').length;
-    const sampleText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 600);
-    res.json({
-      htmlLen: String(html || '').length,
-      finalUrl,
-      reason,
-      rendererUsed,
-      shellDetected: /CleverCoreLoader|scripts\.cleverwebserver\.com/i.test(String(html || '')) || (links.length === 0 && iframeSrcs.length === 0),
-      scriptCount,
-      iframeSrcs: iframeSrcs.slice(0, 20),
-      sampleText,
-      linkCount: links.length,
-      links: links.slice(0, 100),
-    });
+    const title = String(req.query.title || cleanTitle('', pageUrl));
+    const result = await extractAuthorizedStreamsFromPage(pageUrl, site, title);
+    res.json({ site: site.id, pageUrl, count: result.streams.length, reason: result.reason, streams: result.streams });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(502).json({ error: err.message });
   }
 });
 
@@ -1258,7 +1057,7 @@ app.get('/debug/status', async (req, res) => {
       disableCircuitBreaker: DISABLE_CIRCUIT_BREAKER,
       circuitFailThreshold: CIRCUIT_FAIL_THRESHOLD,
       circuitCooldownSec: Math.round(CIRCUIT_COOLDOWN_MS / 1000),
-      allowAnyProxyHost: ALLOW_ANY_PROXY_HOST,
+      approvedMediaHosts: [...EXTRA_PROXY_HOSTS],
       extraProxyHosts: EXTRA_PROXY_HOSTS,
     },
     circuits,
@@ -1293,6 +1092,7 @@ app.get('/background.jpg', (_req, res) => {
 app.get('/', (req, res) => {
   const baseUrl = getBaseUrl(req);
   const install = `${baseUrl}/manifest.json`;
+  const stremioInstall = `stremio://${req.get('host')}/manifest.json`;
   const hasBg = [
     path.join(__dirname, 'background.jpg'),
     path.join(__dirname, 'background.png'),
@@ -1342,7 +1142,7 @@ app.get('/', (req, res) => {
         ${logo ? `<img src="${logo}" alt="logo"/>` : ''}
         <div>
           <h1>Streamzy Streams</h1>
-          <div class="sub">v4.8.1 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
+          <div class="sub">v4.8.3 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
         </div>
       </div>
 
@@ -1350,8 +1150,9 @@ app.get('/', (req, res) => {
         <label>Install in Stremio</label>
         <div class="install">
           <input id="m" readonly value="${install}"/>
-          <button class="primary" onclick="navigator.clipboard.writeText(document.getElementById('m').value)">Copy</button>
-          <a class="btn ghost" href="${install}" target="_blank">Open manifest</a>
+          <a class="btn primary" href="${stremioInstall}">Install in Stremio</a>
+          <button class="primary" onclick="navigator.clipboard.writeText(document.getElementById('m').value)">Copy URL</button>
+          <a class="btn ghost" href="${install}" target="_blank" rel="noopener">Open manifest</a>
         </div>
       </div>
 
@@ -1369,8 +1170,8 @@ app.get('/', (req, res) => {
       <div class="foot">
         Global search uses IMDb IDs and queries <b>all 5 sites</b> in parallel.<br/>
         Domains auto-update via seed probe cache.<br/>
-        Debug: <code>${baseUrl}/debug/search?site=mallumv&q=premam</code>
-        · <code>${baseUrl}/debug/stream?imdb=tt3978720</code><br/>
+        Debug: <code>${baseUrl}/debug/search-all?q=Ray%20Gunn&type=movie</code>
+        · <code>${baseUrl}/debug/status</code><br/>
         Drop <code>logo.png</code> and <code>background.jpg</code> next to server.js for branding.
       </div>
     </div>

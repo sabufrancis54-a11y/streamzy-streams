@@ -34,6 +34,7 @@ module.exports = [
       'https://mallumv.fyi',
     ],
     searchPaths: ['/search.php?q={q}', '/search/{q}', '/?s={q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
+    mediaHosts: [], // Add only CDN hostnames you own or are licensed to proxy.
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -47,6 +48,7 @@ module.exports = [
       'https://dvdplay.xyz',
     ],
     searchPaths: ['/?s={q}', '/search/{q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
+    mediaHosts: [], // Add only CDN hostnames you own or are licensed to proxy.
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -66,6 +68,7 @@ module.exports = [
       '/search?q={q}',
       '/?s={q}',
     ],
+    mediaHosts: [], // Add only CDN hostnames you own or are licensed to proxy.
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -79,6 +82,7 @@ module.exports = [
       'https://www.pikahd.co',
     ],
     searchPaths: ['/?s={q}', '/search?q={q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
+    mediaHosts: [], // Add only CDN hostnames you own or are licensed to proxy.
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -91,6 +95,7 @@ module.exports = [
       'https://katmoviehd.fi',
     ],
     searchPaths: ['/?s={q}', '/search/{q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
+    mediaHosts: [], // Add only CDN hostnames you own or are licensed to proxy.
     embedHosts: KATMOVIEHD_EMBED_HOSTS,
   },
 ];

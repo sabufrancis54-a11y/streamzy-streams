@@ -1,65 +1,77 @@
-# Streamzy 4.8.1
+# Streamzy Streams 4.8.3
 
-## Search and provider reliability
+Streamzy is a Stremio addon with combined title search across the five configured provider catalogs, source-specific catalogs, metadata cards, and HTTP playback for direct media URLs that the operator is authorized to serve.
 
-This maintenance release keeps the original five providers and the existing per-source catalog IDs while improving discovery and troubleshooting:
+## What changed in 4.8.3
 
-- Every configured provider seed is considered (up to `MAX_SEARCH_BASES`, default `8`), not only the first two domains.
-- Domain probes run in parallel, reject common challenge pages, and cache only a responding origin.
-- Search requests run across all candidate origins with bounded concurrency and per-request timeouts.
-- Blogger JSON feeds and JSONP feeds are parsed as structured results.
-- WordPress REST search and post responses are parsed as structured results.
-- Atom/RSS entries and generic same-origin title links are supported in addition to the existing card selectors.
-- Each source returns an independent status and request diagnostics; one provider failure does not cancel the other providers.
-- The series catalog no longer hides a relevant result solely because the source omitted season/series keywords in its title.
+- Fixed the global-search runtime failure: `server.js` used `withTimeout()` without defining it. Global catalog search and IMDb stream lookup now have a shared timeout helper.
+- Synchronized `package.json`, `package-lock.json`, and the manifest version. The mismatched lockfile version could make clean Render installs fail.
+- Added `extraSupported` declarations for both global search catalogs and made the Stremio install deep link visible on the landing page.
+- Preserved encoded ampersands and other URL-escaped characters in Stremio catalog search terms.
+- Queries every configured source independently; one provider outage does not cancel results from the other providers.
+- Searches every configured seed mirror (up to `MAX_SEARCH_BASES`) and checks the compact spelling early (for example, `Ray Gunn` and `RayGunn`).
+- Adds structured Blogger JSON/JSONP, WordPress REST, Atom/RSS, and generic same-origin HTML title parsing.
+- Avoids dropping matching results because a provider omitted reliable movie/series type metadata. Both Stremio catalogs can surface a matching result rather than hiding it.
+- Adds a direct-media parser for `<video>`, `<source>`, approved video metadata, and direct media URLs in first-party player configuration.
+- Stremio stream objects contain a real `url` and only use direct media files/playlists. HTML download pages and third-party landing pages are not mislabeled as playable streams.
+- Supports HLS playlist proxying, relative segment/key rewriting, range headers, upstream redirect validation, and an explicit media-host allowlist.
+- Adds regression tests for manifest shape, all-five-source global search isolation, joined title spelling, mirror coverage, and authorized direct-media extraction.
 
-### Search diagnostics
+## Install locally
 
-Use these endpoints after deployment:
+Requirements: Node.js 20.18.1 or newer (the included `.node-version` is 22.16.0).
 
-```text
-/debug/search?site=movienation&q=Mutiny
-/debug/search-all?q=Mutiny&type=movie
-/debug/search-all?q=Mutiny&type=series
-/debug/status
-/debug/clearcache
-```
-
-`/debug/search` reports the provider status, bases attempted, targets attempted, failed requests, and per-target parser/response diagnostics. `unavailable` means all attempted probes failed; `no-results` means the provider responded but no matching title was discovered.
-
-## Playback and proxy
-
-- Direct media URLs with supported media extensions remain available as direct Stremio streams.
-- HLS playlists (`.m3u8`) are offered through the addon proxy first; relative segment and key URIs on the playlist host (and already-approved hosts) are rewritten through the proxy.
-- Byte-range headers and the upstream range/content headers are preserved for supported media responses.
-- The proxy rejects HTML landing pages instead of passing them off as playable media.
-- The `/resolve` route reports a clear 422 response when it cannot identify a direct media URL, rather than redirecting the player to a non-playable HTML page.
-
-This does not guarantee that every provider item can be played. A source page may have no direct media URL, a host may be offline, or the selected media host may require an unsupported application-specific flow. No DRM, captcha, paywall, login, or access-control bypass is implemented. Use only media that you are authorized to access and stream.
-
-## Runtime and tuning
-
-Node.js `>=20.18.1` is required by the locked Cheerio dependency.
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `SEARCH_BUDGET_MS` | `22000` | Total search budget for one provider |
-| `MAX_SEARCH_BASES` | `8` | Maximum provider domains attempted per search |
-| `SEARCH_PATH_CAP` | `6` | Maximum generated search URLs per domain |
-| `SEARCH_CONCURRENCY` | `14` | Concurrent search requests per provider |
-| `SEARCH_REQUEST_TIMEOUT_MS` | `4500` | Timeout for one search request |
-| `MAX_SEARCH_RENDERER_CALLS` | `3` | Optional rendered search requests |
-| `MAX_DOMAIN_PROBES` | `8` | Domain candidates probed concurrently |
-| `DOMAIN_PROBE_TIMEOUT_MS` | `4500` | Timeout for one domain probe |
-
-Optional renderer environment variables remain supported: `FLARESOLVERR_URL`, `BROWSERLESS_TOKEN`, `BROWSERLESS_URL`, and `SCRAPINGBEE_API_KEY`. Configure them only for services you control or are authorized to use.
-
-## Install and verify
-
-```powershell
+```bash
 npm ci
 npm test
 npm start
 ```
 
-Then verify `/health`, `/manifest.json`, and `/debug/search-all?q=Mutiny&type=movie` on the deployed service. The included tests use fixtures and mocked transport; they do not claim live provider availability or playback verification.
+Then open:
+
+- `/health` — service and addon version
+- `/manifest.json` — Stremio manifest
+- `/debug/search-all?q=Ray%20Gunn&type=movie` — combined provider diagnostics
+- `/debug/search?site=movienation&q=Ray%20Gunn` — one provider's search diagnostics
+- `/debug/status` — provider circuit state
+- `/debug/media?site=mallumv&url=https%3A%2F%2F...` — direct-media detection for an authorized provider page
+
+The home page (`/`) includes the `stremio://` install link and a copyable HTTPS manifest URL.
+
+## Render deployment
+
+Use:
+
+- Build command: `npm ci --omit=dev`
+- Start command: `npm start`
+- Health check path: `/health`
+
+The lockfile root version now matches `package.json`. Do not manually change only one of those files when bumping the release version.
+
+## Search tuning
+
+| Environment variable | Default | Purpose |
+|---|---:|---|
+| `SEARCH_BUDGET_MS` | `30000` | Per-provider total search budget |
+| `MAX_SEARCH_BASES` | `12` | Maximum configured mirror origins attempted |
+| `SEARCH_PATH_CAP` | `18` | Search URL cap per mirror |
+| `SEARCH_CONCURRENCY` | `18` | Per-provider request concurrency |
+| `SEARCH_REQUEST_TIMEOUT_MS` | `3500` | Timeout for one search request |
+| `MAX_SEARCH_RENDERER_CALLS` | `3` | Optional rendered-search requests; set `0` to disable |
+| `MAX_DOMAIN_PROBES` | `8` | Resolver probe concurrency/cap |
+| `DOMAIN_PROBE_TIMEOUT_MS` | `4500` | One domain probe timeout |
+| `MEDIA_PAGE_TIMEOUT_MS` | `10000` | Timeout reading a provider title page |
+
+## Authorized media hosts
+
+A provider page can expose direct `.m3u8`, `.mp4`, `.mkv`, `.webm`, `.m4v`, `.mov`, or `.mpd` URLs on its own configured domain. For a CDN that you own or are licensed to proxy, set `ALLOWED_MEDIA_HOSTS` to a comma-separated list of hostnames (no scheme or path), for example:
+
+```text
+ALLOWED_MEDIA_HOSTS=media.example.com,cdn.example.com
+```
+
+The addon does not unwrap third-party download-host landing pages or bypass logins, captchas, DRM, paywalls, or other access controls. Only direct media URLs from configured provider pages or explicitly approved media hosts are emitted as Stremio streams. Keep the CDN allowlist limited to hosts you control or are authorized to distribute.
+
+## Verification scope
+
+The included automated tests use fixture HTML/JSON and mocked provider requests. They validate route structure, global-search isolation, query matching, parsing, and direct-media filtering. They do **not** prove that every configured domain is currently online, that every title exists in a provider index, or that every media host is compatible with Stremio. Those require live provider credentials/availability and a playback test on the deployed service.
