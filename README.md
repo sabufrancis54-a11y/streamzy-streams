@@ -1,34 +1,60 @@
-# Streamzy 4.8.0
+# Streamzy 4.8.1
 
-## Search-engine maintenance build
+## Search and provider reliability
 
-This build adds a provider-agnostic metadata search layer and two combined Stremio search catalogs:
+This maintenance release keeps the original five providers and the existing per-source catalog IDs while improving discovery and troubleshooting:
 
-- `Streamzy Global Movies`
-- `Streamzy Global Series & Anime`
+- Every configured provider seed is considered (up to `MAX_SEARCH_BASES`, default `8`), not only the first two domains.
+- Domain probes run in parallel, reject common challenge pages, and cache only a responding origin.
+- Search requests run across all candidate origins with bounded concurrency and per-request timeouts.
+- Blogger JSON feeds and JSONP feeds are parsed as structured results.
+- WordPress REST search and post responses are parsed as structured results.
+- Atom/RSS entries and generic same-origin title links are supported in addition to the existing card selectors.
+- Each source returns an independent status and request diagnostics; one provider failure does not cancel the other providers.
+- The series catalog no longer hides a relevant result solely because the source omitted season/series keywords in its title.
 
-Each configured source is queried independently and in parallel. A timeout or error from one source is recorded and does not cancel the other source searches. Combined results are relevance-ranked and deduplicated by normalized title and release year. The existing per-source catalogs remain available for browsing; search is centralized in the two combined catalogs to avoid repeated provider requests and duplicate search cards.
+### Search diagnostics
 
-Title matching is shared between the catalog and IMDb candidate-ranking paths. It handles punctuation, Unicode accents and non-Latin scripts, joined/split words (for example `Ray Gunn` / `RayGunn`), small spelling errors, years, season/episode qualifiers, release tags, and alternate-title fields when a source supplies them. Matching has explicit coverage thresholds to avoid returning unrelated results.
-
-`GET /debug/search-all?q=TITLE&type=movie|series` reports per-source match/no-result/failure state, request failures, result counts, elapsed time, and unique matches. Example:
+Use these endpoints after deployment:
 
 ```text
-/debug/search-all?q=Ray%20Gunn&type=movie
+/debug/search?site=movienation&q=Mutiny
+/debug/search-all?q=Mutiny&type=movie
+/debug/search-all?q=Mutiny&type=series
+/debug/status
+/debug/clearcache
 ```
 
-## Scope and limitations
+`/debug/search` reports the provider status, bases attempted, targets attempted, failed requests, and per-target parser/response diagnostics. `unavailable` means all attempted probes failed; `no-results` means the provider responded but no matching title was discovered.
 
-- This is not a promise that every title worldwide exists in the configured sources. Results depend on provider indexes being searchable and accessible.
-- The source-specific download-link extraction logic and external download-host resolution code were not expanded in this build. Search listing requests and shared metadata title matching were improved; direct media extraction remains unchanged. No captcha, DRM, paywall, or access-control bypass was added.
-- No third-party provider can be assumed available; use `/debug/search-all` to see which sources returned results or failed.
-- The global catalogs deduplicate matching title cards across sources and label the source sites found. Each card's stream route remains tied to its selected source page, using the project's existing stream behavior.
-- Stremio's standard catalog types here remain `movie` and `series`; anime is grouped under series. Live TV is not implemented.
-- The proxy should only be used for media the operator is authorized to access and stream.
+## Playback and proxy
 
-## Runtime
+- Direct media URLs with supported media extensions remain available as direct Stremio streams.
+- HLS playlists (`.m3u8`) are offered through the addon proxy first; relative segment and key URIs on the playlist host (and already-approved hosts) are rewritten through the proxy.
+- Byte-range headers and the upstream range/content headers are preserved for supported media responses.
+- The proxy rejects HTML landing pages instead of passing them off as playable media.
+- The `/resolve` route reports a clear 422 response when it cannot identify a direct media URL, rather than redirecting the player to a non-playable HTML page.
 
-Node.js `>=20.18.1` is required by the locked Cheerio dependency. Set `SEARCH_BUDGET_MS` to adjust the per-source search budget (default 18 seconds), and `SEARCH_PATH_CAP` to adjust how many generated search URLs are tried per base (default 8, fetched with bounded concurrency).
+This does not guarantee that every provider item can be played. A source page may have no direct media URL, a host may be offline, or the selected media host may require an unsupported application-specific flow. No DRM, captcha, paywall, login, or access-control bypass is implemented. Use only media that you are authorized to access and stream.
+
+## Runtime and tuning
+
+Node.js `>=20.18.1` is required by the locked Cheerio dependency.
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `SEARCH_BUDGET_MS` | `22000` | Total search budget for one provider |
+| `MAX_SEARCH_BASES` | `8` | Maximum provider domains attempted per search |
+| `SEARCH_PATH_CAP` | `6` | Maximum generated search URLs per domain |
+| `SEARCH_CONCURRENCY` | `14` | Concurrent search requests per provider |
+| `SEARCH_REQUEST_TIMEOUT_MS` | `4500` | Timeout for one search request |
+| `MAX_SEARCH_RENDERER_CALLS` | `3` | Optional rendered search requests |
+| `MAX_DOMAIN_PROBES` | `8` | Domain candidates probed concurrently |
+| `DOMAIN_PROBE_TIMEOUT_MS` | `4500` | Timeout for one domain probe |
+
+Optional renderer environment variables remain supported: `FLARESOLVERR_URL`, `BROWSERLESS_TOKEN`, `BROWSERLESS_URL`, and `SCRAPINGBEE_API_KEY`. Configure them only for services you control or are authorized to use.
+
+## Install and verify
 
 ```powershell
 npm ci
@@ -36,4 +62,4 @@ npm test
 npm start
 ```
 
-Then verify `/health` and `/manifest.json`.
+Then verify `/health`, `/manifest.json`, and `/debug/search-all?q=Mutiny&type=movie` on the deployed service. The included tests use fixtures and mocked transport; they do not claim live provider availability or playback verification.

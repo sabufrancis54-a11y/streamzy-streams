@@ -171,7 +171,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '6.1.0',
+    version: '4.8.1',
     name: 'Streamzy Streams',
     description: 'Global title search across configured movie, series and anime metadata catalogs.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -261,11 +261,11 @@ async function searchAllConfiguredSites(query, type) {
   const active = sites.filter((site) => !isSiteSkipped(site) && !(type === 'movie' && isAnimeOnlySite(site)));
   const outcomes = await Promise.allSettled(active.map(async (site) => {
     const startedAt = Date.now();
-    const result = await withTimeout(searchSiteWithMeta(site, query), 20500);
+    const result = await withTimeout(searchSiteWithMeta(site, query), 27500);
     const ranked = SearchEngine.dedupeCandidates(result.items || [], query)
-      .filter((entry) => type === 'series'
-        ? (isAnimeOnlySite(site) || looksLikeSeries(entry.candidate))
-        : !looksLikeSeries(entry.candidate));
+      // Provider indexes often omit content-type metadata. Keep all relevant
+      // matches in the series catalog rather than hiding untagged series titles.
+      .filter((entry) => type === 'series' ? true : !looksLikeSeries(entry.candidate));
     const probes = Array.isArray(result.debug?.probes) ? result.debug.probes : [];
     const failedRequests = probes.filter((probe) => probe.error || (probe.htmlLen === 0 && probe.reason)).length;
     return {
@@ -562,13 +562,15 @@ function curateStreams(
     if (!target || isBlockedUrl(target) || /\/sliderr?\//i.test(target)) continue;
 
     const kind = classifyStreamKind(s);
-    // v5.1.0: keep EXT/RESOLVE mirrors alongside DIRECT/PROXY streams
+    if (hasPlayableDirectOrProxy && (kind === 'EXT' || kind === 'RESOLVE')) continue;
 
     const key = `${s.sourceSite || ''}|${kind}|${normalizeStreamTargetKey(target)}`;
     if (seen.has(key)) continue;
 
     const releaseLine = (s.releaseTitle || s.title || '').split('\n')[0].trim();
-// v5.1.0: do not cap perReleaseKind to 1 so all mirrors are preserved
+    const relKey = `${s.sourceSite || ''}|${kind}|${s.quality || 'AUTO'}|${releaseLine}`;
+    if ((perReleaseKind.get(relKey) || 0) >= 1) continue;
+    perReleaseKind.set(relKey, (perReleaseKind.get(relKey) || 0) + 1);
 
     seen.add(key);
     deduped.push(s);
@@ -614,6 +616,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     recordHosts(responseHosts);
     streams.forEach((s) => {
       const label = s.sourceSite || sourceLabel;
+      if (query && s.releaseTitle && !titleMatchesTarget(s.releaseTitle, query)) return;
       out.push({ ...s, sourceSite: label });
     });
     if (streams.length) recordSiteSuccess(sourceSite.id);
@@ -623,7 +626,11 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   }
 
   if (query) {
-    const others = sites.filter((s) => s.id !== sourceSite.id && !isSiteSkipped(s));
+    const others = sites.filter((s) => {
+      if (s.id === sourceSite.id || isSiteSkipped(s)) return false;
+      if (s.id === 'mallumv') return true;
+      return HAS_EXTERNAL_RENDERER;
+    });
     await Promise.allSettled(
       others.map(async (other) => {
         if (isSiteCoolingDown(other.id)) {
@@ -637,6 +644,8 @@ async function extractAcrossSites(sourceSite, pageUrl) {
             const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 24000);
             recordHosts(responseHosts);
             streams.forEach((s) => {
+              const titleToCheck = s.releaseTitle || match.title || '';
+              if (!titleMatchesTarget(titleToCheck, query)) return;
               out.push({ ...s, sourceSite: getSiteName(other) });
             });
           }
@@ -686,7 +695,7 @@ async function extractFromImdbId(rawId, type) {
     const title = meta.name;
     const year = meta.year || String(meta.releaseInfo || '').slice(0, 4);
     const animeMeta = isAnimeMetadata(meta);
-    const activeSites = sites.filter((s) => !isSiteSkipped(s));
+    const activeSites = sites.filter((s) => !isSiteSkipped(s) && (!isAnimeOnlySite(s) || animeMeta));
     console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', `across ${activeSites.length} sites`);
 
     const out = [];
@@ -729,7 +738,8 @@ async function extractFromImdbId(rawId, type) {
               const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
               for (const s of streams) {
-                // v5.1.0: retain all streams from matched pages without dropping on releaseTitle mismatch
+                const candidateLabel = s.releaseTitle || match.title || '';
+                if (!titleMatchesTarget(candidateLabel, title)) continue;
                 // year is soft preference only — do not drop streams when year text differs
 
                 siteStreams.push({
@@ -816,30 +826,25 @@ function buildStreamObjects(s, baseUrl) {
       }
     })();
 
-    const streams = [
-      {
-        name: `${sourceName} • ${q}`,
-        title: `${header}\n${detailLine}\nDirect HTTPS`,
-        url: s.url,
-        behaviorHints: {
-          notWebReady: true,
-          bingeGroup,
-          ...(filename ? { filename } : {}),
-          proxyHeaders: {
-            request: {
-              'User-Agent': USER_AGENT,
-              ...(needsReferer && host ? { Referer: `https://${host}/` } : {}),
-            },
+    const directStream = {
+      name: `${sourceName} • ${q}`,
+      title: `${header}\n${detailLine}\nDirect HTTPS`,
+      url: s.url,
+      behaviorHints: {
+        notWebReady: true,
+        bingeGroup,
+        ...(filename ? { filename } : {}),
+        proxyHeaders: {
+          request: {
+            'User-Agent': USER_AGENT,
+            ...(needsReferer && host ? { Referer: `https://${host}/` } : {}),
           },
         },
       },
-    ];
-
-    // Always offer proxy — critical for 4K/SDR/large mkv to reduce buffering
-    // (player gets stable Range + Referer through our edge)
-    streams.push({
+    };
+    const proxyStream = {
       name: `${sourceName} PROXY • ${q}`,
-      title: `${header}\n${detailLine}\nProxy (best for 4K / large files)`,
+      title: `${header}\n${detailLine}\nProxy (Range + playlist support)`,
       url: `${baseUrl}/proxy?url=${encodeURIComponent(s.url)}`,
       behaviorHints: {
         notWebReady: true,
@@ -852,31 +857,28 @@ function buildStreamObjects(s, baseUrl) {
           },
         },
       },
-    });
-    return streams;
+    };
+    // HLS manifests often need their relative segments and key URIs rewritten
+    // through the addon proxy, so prefer that entry while keeping direct fallback.
+    return isHls ? [proxyStream, directStream] : [directStream, proxyStream];
   }
 
   if (!rawUrl || isBlockedUrl(rawUrl)) return [];
 
-  const resolveUrl = `${baseUrl}/resolve?u=${encodeURIComponent(rawUrl)}`;
   if (IN_APP_ONLY && !s._allowExternalFallback) {
+    if (isHtmlLandingPage(rawUrl)) return [];
     return [
       {
         name: `${sourceName} HTTP • ${q}`,
         title: `${header}\n${detailLine}\nHTTP stream mirror`,
-        url: isHtmlLandingPage(rawUrl) ? resolveUrl : `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
+        url: `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
         behaviorHints: { notWebReady: true, bingeGroup },
       },
     ];
   }
 
+  const resolveUrl = `${baseUrl}/resolve?u=${encodeURIComponent(rawUrl)}`;
   const out = [
-    {
-      name: `${sourceName} RESOLVE • ${q}`,
-      title: `${header}\n${detailLine}\nHTTP unwrap on click`,
-      url: resolveUrl,
-      behaviorHints: { notWebReady: true, bingeGroup },
-    },
     {
       name: `${sourceName} EXT • ${q}`,
       title: `${header}\n${detailLine}\nExternal download`,
@@ -884,6 +886,14 @@ function buildStreamObjects(s, baseUrl) {
       behaviorHints: { notWebReady: true, bingeGroup },
     },
   ];
+  if (!isHtmlLandingPage(rawUrl)) {
+    out.push({
+      name: `${sourceName} RESOLVE • ${q}`,
+      title: `${header}\n${detailLine}\nHTTP unwrap on click`,
+      url: resolveUrl,
+      behaviorHints: { notWebReady: true, bingeGroup },
+    });
+  }
   return out;
 }
 
@@ -919,12 +929,12 @@ app.get('/resolve', async (req, res) => {
       }
     }
     const extracted = await extractStreams(finalUrl || target, pseudoSite);
-    recordHosts(responseHosts);
+    recordHosts(extracted?.responseHosts || responseHosts);
     const direct = (extracted?.streams || []).find((st) => st.url && isPlayableMediaUrl(st.url));
     if (direct?.url) return res.redirect(302, direct.url);
-    return res.redirect(302, finalUrl || target);
+    return res.status(422).type('text/plain').send('No direct media URL was detected. The supplied page is not a playable stream.');
   } catch (_) {
-    return res.redirect(302, target);
+    return res.status(502).type('text/plain').send('Media resolution failed.');
   }
 });
 
@@ -1007,21 +1017,54 @@ function hostMatches(hostname, allowedSet) {
   return false;
 }
 
+function rewriteHlsPlaylist(source, playlistUrl, baseUrl, allowedHosts) {
+  const playlistHost = (() => { try { return new URL(playlistUrl).hostname.toLowerCase(); } catch (_) { return ''; } })();
+  const rewrite = (raw) => {
+    const value = String(raw || '').trim();
+    if (!value || /^(?:data:|skd:|urn:)/i.test(value)) return value;
+    try {
+      const absolute = new URL(value, playlistUrl);
+      if (!['http:', 'https:'].includes(absolute.protocol) || isPrivateOrLocalHost(absolute.hostname)) return value;
+      const host = absolute.hostname.toLowerCase();
+      if (host !== playlistHost && !hostMatches(host, allowedHosts)) return absolute.toString();
+      return `${baseUrl}/proxy?url=${encodeURIComponent(absolute.toString())}`;
+    } catch (_) { return value; }
+  };
+
+  return String(source || '').split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      return line.replace(/URI=("|')([^"']+)\1/gi, (_match, quote, uri) => `URI=${quote}${rewrite(uri)}${quote}`);
+    }
+    return rewrite(trimmed);
+  }).join('\n');
+}
+
+async function readStreamLimited(stream, maxBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error('playlist-too-large');
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 app.get('/proxy', async (req, res) => {
   const target = req.query.url;
   if (!target || typeof target !== 'string' || isBlockedUrl(target)) return res.status(400).send('Invalid url');
   let u;
   try { u = new URL(target); } catch (_) { return res.status(400).send('Invalid url'); }
-  if (isPrivateOrLocalHost(u.hostname)) return res.status(403).send('Private host blocked');
+  if (!['http:', 'https:'].includes(u.protocol) || isPrivateOrLocalHost(u.hostname)) return res.status(403).send('Host blocked');
 
   const allowed = await getAllowedHosts();
-  if (!ALLOW_ANY_PROXY_HOST && !hostMatches(u.hostname, allowed)) {
-    return res.status(403).send(`Host not allowed: ${u.hostname}`);
-  }
+  if (!ALLOW_ANY_PROXY_HOST && !hostMatches(u.hostname, allowed)) return res.status(403).send(`Host not allowed: ${u.hostname}`);
 
   let upstream;
   try {
-    const headers = { 'User-Agent': USER_AGENT, Referer: `https://${u.hostname}/`, Accept: '*/*' };
+    const headers = { 'User-Agent': USER_AGENT, Referer: `${u.protocol}//${u.hostname}/`, Accept: '*/*' };
     if (req.headers.range) headers.Range = req.headers.range;
     upstream = await axios({
       url: target,
@@ -1032,27 +1075,54 @@ app.get('/proxy', async (req, res) => {
       validateStatus: () => true,
       headers,
     });
-    // The incoming request's close event can fire after its body is consumed;
-    // listen to the outgoing response so a healthy stream is not cut off early.
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        try { upstream?.data?.destroy?.(); } catch (_) {}
-      }
-    });
+
+    const contentType = String(upstream.headers?.['content-type'] || '').toLowerCase();
+    const looksLikePlaylist = /mpegurl|vnd\.apple\.mpegurl/i.test(contentType) || /\.m3u8(?:\?|#|$)/i.test(u.pathname);
+    if (upstream.status >= 400) {
+      for (const h of ['content-type', 'retry-after']) if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
+      res.status(upstream.status);
+      upstream.data.pipe(res);
+      return;
+    }
+
+    if (looksLikePlaylist) {
+      const playlist = await readStreamLimited(upstream.data);
+      if (!/^\s*#EXTM3U/m.test(playlist)) return res.status(502).type('text/plain').send('Upstream did not return a valid HLS playlist.');
+      const rewritten = rewriteHlsPlaylist(playlist, target, getBaseUrl(req), allowed);
+      res.status(upstream.status);
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+      res.send(rewritten);
+      return;
+    }
+
+    if (/text\/html|application\/xhtml\+xml/i.test(contentType)) {
+      upstream.data.destroy();
+      return res.status(415).type('text/plain').send('The upstream returned an HTML page, not a playable media stream.');
+    }
+
     res.status(upstream.status);
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
       if (upstream.headers[h]) res.setHeader(h, upstream.headers[h]);
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        try { upstream?.data?.destroy?.(); } catch (_) {}
+      }
+    });
     upstream.data.on('error', () => {
       if (!res.headersSent) res.status(502);
       res.end();
     });
     upstream.data.pipe(res);
-  } catch (_) {
+  } catch (err) {
     try { upstream?.data?.destroy?.(); } catch (_) {}
-    if (!res.headersSent) res.status(502).send('Upstream error');
+    console.error('[proxy]', err.message || err);
+    if (!res.headersSent) res.status(502).send(err.message === 'playlist-too-large' ? 'HLS playlist too large' : 'Upstream error');
   }
 });
 
@@ -1108,7 +1178,7 @@ app.get('/debug/search', async (req, res) => {
   if (!site) return res.status(400).json({ error: 'bad site' });
   const t0 = Date.now();
   try {
-    const result = await withTimeout(searchSiteWithMeta(site, q), 42000);
+    const result = await withTimeout(searchSiteWithMeta(site, q), 50000);
     const { items, debug } = result;
     res.json({
       count: items.length,
@@ -1272,7 +1342,7 @@ app.get('/', (req, res) => {
         ${logo ? `<img src="${logo}" alt="logo"/>` : ''}
         <div>
           <h1>Streamzy Streams</h1>
-          <div class="sub">v5.1.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
+          <div class="sub">v4.8.1 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
         </div>
       </div>
 

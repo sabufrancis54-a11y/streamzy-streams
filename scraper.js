@@ -11,12 +11,13 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const HTTP_TIMEOUT_MS = Number(process.env.SCRAPER_TIMEOUT_MS) || 10000;
-const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 120;
-const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 250;
-const MAX_SEARCH_RENDERER_CALLS = Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 2;
+const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 48;
+const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
+const MAX_SEARCH_RENDERER_CALLS = Math.max(0, Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 3);
 const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
+const DEFAULT_SEARCH_BUDGET_MS = Math.max(8000, Number(process.env.SEARCH_BUDGET_MS) || 22000);
 
-const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
+const secureHttpsAgent = new https.Agent({ rejectUnauthorized: true });
 
 const http = axios.create({
   timeout: HTTP_TIMEOUT_MS,
@@ -63,7 +64,7 @@ const _searchCache = new Map();
 const _streamCache = new Map();
 const _sitemapCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
-const SEARCH_EMPTY_TTL = 0;
+const SEARCH_EMPTY_TTL = 15 * 1000;
 const STREAM_TTL = 12 * 60 * 1000;
 const STREAM_EMPTY_TTL = 20 * 1000;
 
@@ -163,7 +164,6 @@ function titleFromSlug(pageUrl) {
     const seg = new URL(pageUrl).pathname.split('/').filter(Boolean).pop() || '';
     return (
       safeDecode(seg)
-        .replace(/^page-\d+-+/i, '')
         .replace(/^\d+-download-/, '')
         .replace(/\.(html?|xhtml|php|aspx?)$/i, '')
         .replace(/[-_]+/g, ' ')
@@ -263,113 +263,125 @@ function extractJsonLdMetadata(html, pageUrl) {
 }
 
 function unpackPackerJs(html) {
-  const raw = String(html || '');
-  const chunks = [raw];
+  const chunks = [String(html || '')];
   const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)/g;
   let m;
   let count = 0;
-  while ((m = re.exec(raw)) !== null && count < 6) {
+  while ((m = re.exec(html)) !== null && count < 6) {
     count += 1;
-    try {
-      let payload = m[1];
-      const radix = Math.min(36, Math.max(2, Number(m[2]) || 36));
-      const syms = m[4].split('|');
-      for (let i = syms.length - 1; i >= 0; i -= 1) {
-        if (!syms[i]) continue;
-        const token = i.toString(radix);
-        payload = payload.replace(new RegExp(`\\b${token}\\b`, 'g'), syms[i]);
-      }
-      chunks.push(payload);
-    } catch (_) {}
+    let payload = m[1];
+    const radix = Number(m[2]) || 36;
+    const syms = m[4].split('|');
+    for (let i = syms.length - 1; i >= 0; i -= 1) {
+      if (!syms[i]) continue;
+      const token = i.toString(radix);
+      payload = payload.replace(new RegExp(`\\b${token}\\b`, 'g'), syms[i]);
+    }
+    chunks.push(payload);
   }
   return chunks.join('\n');
 }
 
-async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = true, rejectSoftShell = false } = {}) {
+async function fetchHtmlWithFallback(url, { renderJs = false, allowRenderer = true, rejectSoftShell = false, timeoutMs = HTTP_TIMEOUT_MS } = {}) {
   if (!url || isBlockedUrl(url)) {
-    return { html: '', finalUrl: url, reason: 'blocked-or-empty-url', rendererUsed: false };
+    return { html: '', finalUrl: url, reason: 'blocked-or-empty-url', rendererUsed: false, status: 0, contentType: '' };
   }
 
   let lastReason = 'request-failed';
+  let lastStatus = 0;
+  let lastContentType = '';
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       let res;
       try {
-        res = await http.get(url);
+        res = await http.get(url, { timeout: timeoutMs, maxContentLength: 5 * 1024 * 1024 });
       } catch (err) {
         const msg = String(err?.message || '');
         if (/unable to get local issuer certificate|self-signed certificate|certificate has expired/i.test(msg)) {
-          res = await http.get(url, { httpsAgent: insecureHttpsAgent });
+          // Keep certificate verification enabled. A broken origin certificate is
+          // reported rather than silently trusting an unverified TLS connection.
+          res = await http.get(url, { timeout: timeoutMs, httpsAgent: secureHttpsAgent, maxContentLength: 5 * 1024 * 1024 });
         } else {
           throw err;
         }
       }
-      const statusCode = Number(res.status) || 200;
-      const rawHtml = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
-      const finalUrl = res.request?.res?.responseUrl || url;
-      const isCfError =
-        statusCode === 403 || statusCode === 429 ||
-        /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details/i.test(rawHtml);
-      if (!isBlockedUrl(finalUrl) && rawHtml.length > 20 && !isCfError) {
+      const rawHtml = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
+      const finalUrl = res.request?.res?.responseUrl || res.request?._redirectable?._currentUrl || url;
+      const status = Number(res.status || 0);
+      const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+      lastStatus = status;
+      lastContentType = contentType;
+      const isCfError = /cf-browser-verification|just a moment|checking your browser|5xx-error-landing|cf-error-details|attention required/i.test(rawHtml);
+      const isChallenge = isCfError || /captcha|verify you are human|access denied|automated requests/i.test(rawHtml.slice(0, 12000));
+      const isErrorStatus = status < 200 || status >= 400;
+
+      if (!isBlockedUrl(finalUrl) && rawHtml.length > 20 && !isChallenge && !isErrorStatus) {
         if (rejectSoftShell && isSvelteKitLoadingShell(rawHtml)) {
           lastReason = 'sveltekit-soft-shell';
-          break;
+        } else {
+          return {
+            html: unpackPackerJs(rawHtml), finalUrl, reason: 'ok', rendererUsed: false,
+            status, contentType,
+          };
         }
-        return { html: unpackPackerJs(rawHtml), finalUrl, statusCode, reason: 'ok', rendererUsed: false };
+      } else {
+        lastReason = isChallenge ? 'challenge-or-access-denied'
+          : isErrorStatus ? `http-status-${status}`
+          : `short-html-${rawHtml.length}`;
       }
-      lastReason = isCfError ? `http-${statusCode}-waf` : `short-html-${rawHtml.length}`;
     } catch (err) {
-      lastReason = err.message || 'http-error';
+      lastStatus = Number(err?.response?.status || lastStatus || 0);
+      lastContentType = String(err?.response?.headers?.['content-type'] || lastContentType || '').toLowerCase();
+      lastReason = lastStatus ? `http-status-${lastStatus}` : (err.message || 'http-error');
     }
-    if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 200));
   }
 
   if (!allowRenderer) {
-    return { html: '', finalUrl: url, reason: `${lastReason}-renderer-skipped`, rendererUsed: false };
+    return { html: '', finalUrl: url, reason: `${lastReason}-renderer-skipped`, rendererUsed: false, status: lastStatus, contentType: lastContentType };
   }
 
   const flaresolverrUrl = process.env.FLARESOLVERR_URL;
   if (flaresolverrUrl) {
     try {
       const endpoint = `${flaresolverrUrl.replace(/\/+$/, '')}/v1`;
-      const r = await axios.post(
-        endpoint,
-        { cmd: 'request.get', url, maxTimeout: 25000 },
-        { timeout: 28000 }
-      );
+      const r = await axios.post(endpoint, { cmd: 'request.get', url, maxTimeout: 25000 }, { timeout: 28000 });
       const html = String(r.data?.solution?.response || '');
       const finalUrl = r.data?.solution?.url || url;
-      if (html) return { html: unpackPackerJs(html), finalUrl, reason: 'flaresolverr-ok', rendererUsed: true };
-    } catch (_) {}
+      if (html && !/captcha|verify you are human|access denied/i.test(html.slice(0, 12000))) {
+        return { html: unpackPackerJs(html), finalUrl, reason: 'flaresolverr-ok', rendererUsed: true, status: 200, contentType: 'text/html' };
+      }
+    } catch (err) { lastReason = `flaresolverr:${err.message || 'failed'}`; }
   }
 
   const browserlessToken = process.env.BROWSERLESS_TOKEN;
   if (browserlessToken) {
     try {
       const base = (process.env.BROWSERLESS_URL || 'https://chrome.browserless.io').replace(/\/+$/, '');
-      const r = await axios.post(
-        `${base}/content?token=${encodeURIComponent(browserlessToken)}`,
-        { url, gotoOptions: { waitUntil: 'networkidle2', timeout: 18000 } },
-        { timeout: 20000 }
-      );
+      const r = await axios.post(`${base}/content?token=${encodeURIComponent(browserlessToken)}`, {
+        url, gotoOptions: { waitUntil: 'networkidle2', timeout: 18000 },
+      }, { timeout: 20000 });
       const html = String(r.data || '');
-      if (html) return { html: unpackPackerJs(html), finalUrl: url, reason: 'browserless-ok', rendererUsed: true };
-    } catch (_) {}
+      if (html && !/captcha|verify you are human|access denied/i.test(html.slice(0, 12000))) {
+        return { html: unpackPackerJs(html), finalUrl: url, reason: 'browserless-ok', rendererUsed: true, status: 200, contentType: 'text/html' };
+      }
+    } catch (err) { lastReason = `browserless:${err.message || 'failed'}`; }
   }
 
   const beeKey = process.env.SCRAPINGBEE_API_KEY;
   if (beeKey) {
     try {
       const r = await axios.get('https://app.scrapingbee.com/api/v1/', {
-        params: { api_key: beeKey, url, render_js: renderJs ? 'true' : 'false' },
-        timeout: 25000,
+        params: { api_key: beeKey, url, render_js: renderJs ? 'true' : 'false' }, timeout: 25000,
       });
       const html = String(r.data || '');
-      if (html) return { html: unpackPackerJs(html), finalUrl: url, reason: 'scrapingbee-ok', rendererUsed: true };
-    } catch (_) {}
+      if (html && !/captcha|verify you are human|access denied/i.test(html.slice(0, 12000))) {
+        return { html: unpackPackerJs(html), finalUrl: url, reason: 'scrapingbee-ok', rendererUsed: true, status: 200, contentType: 'text/html' };
+      }
+    } catch (err) { lastReason = `scrapingbee:${err.message || 'failed'}`; }
   }
 
-  return { html: '', finalUrl: url, reason: lastReason, rendererUsed: false };
+  return { html: '', finalUrl: url, reason: lastReason, rendererUsed: false, status: lastStatus, contentType: lastContentType };
 }
 
 function extractPosterFromEl($, el, baseUrl) {
@@ -497,8 +509,6 @@ function buildQueryVariants(query, siteId = '') {
   if (!raw) return [''];
   const effectiveQuery = siteId === 'pikahd' ? normalizeAnimeQuery(raw) : raw;
   const variants = [effectiveQuery];
-  const beforeColon = raw.split(':')[0].trim();
-  if (beforeColon && beforeColon.length >= 2 && !variants.includes(beforeColon)) variants.push(beforeColon);
   if (raw !== effectiveQuery && !variants.includes(raw)) variants.push(raw);
   const tokens = coreTokens(effectiveQuery);
   if (tokens.length) {
@@ -524,80 +534,104 @@ function hasExplicitNoResultsMarker($, html) {
   return /not\s+found|404/i.test(titleText) && String(html || '').length < 25000;
 }
 
-const _wafBlockedHosts = new Map();
-const WAF_BLOCK_TTL_MS = 5 * 60 * 1000;
-function isHostWafBlocked(originKey) {
-  const until = _wafBlockedHosts.get(originKey);
-  if (!until) return false;
-  if (Date.now() >= until) {
-    _wafBlockedHosts.delete(originKey);
-    return false;
-  }
-  return true;
-}
-function markHostWafBlocked(originKey) {
-  if (!originKey) return;
-  _wafBlockedHosts.set(originKey, Date.now() + WAF_BLOCK_TTL_MS);
-}
-
-const _deadSearchPaths = new Map();
-const _feedRangeSig = new Map();
-function feedRangeSignature(cards) {
-  if (!Array.isArray(cards) || !cards.length) return '';
-  const first = String(cards[0]?.pageUrl || '').replace(/https?:\/\/[^/]+/i, '');
-  const last = String(cards[cards.length - 1]?.pageUrl || '').replace(/https?:\/\/[^/]+/i, '');
-  return `${cards.length}|${first}|${last}`;
-}
-
 const _homeSigCache = new Map();
 const HOME_SIG_TTL = 15 * 60 * 1000;
 
-function extractBloggerFeedEntries(rawText, target, seenUrls, query, strictMatch, items) {
-  const trimmed = String(rawText || '').trim();
-  if (!trimmed.startsWith('{')) return false;
-  try {
-    const json = JSON.parse(trimmed);
-    const entries = json?.feed?.entry;
-    if (!Array.isArray(entries)) return false;
-    const qTokens = coreTokens(query);
-    const isQueryFeed = /[?&]q=[^&]+/i.test(String(target || ''));
-    for (const entry of entries) {
-      const titleObj = entry?.title;
-      const rawTitle = (typeof titleObj === 'string' ? titleObj : titleObj?.$t) || titleObj?.value || '';
-      const links = Array.isArray(entry?.link) ? entry.link : [];
-      const alt = links.find((l) => l?.rel === 'alternate' && l?.href) || links.find((l) => l?.href);
-      const pageUrl = absoluteUrl(target, alt?.href || '');
-      if (!pageUrl || seenUrls.has(pageUrl)) continue;
-      const title = cleanTitle(rawTitle, pageUrl);
-      if (JUNK_TITLE_RE.test(title)) continue;
-
-      const isRootOrHome =
-        /^home$/i.test(title.trim()) ||
-        (() => {
-          try {
-            const p = new URL(pageUrl).pathname.replace(/\/+$/, '');
-            return p === '' || p === '/index.html';
-          } catch (_) {
-            return false;
-          }
-        })();
-      if (query && isRootOrHome) continue;
-
-      if (query && !isQueryFeed) {
-        if (!matchesQuery(title, pageUrl, query, { strict: strictMatch })) continue;
-      } else if (query && qTokens.length > 0) {
-        const stats = tokenMatchStats(title, pageUrl, query);
-        if (stats.total >= 2 && stats.hits === 0) continue;
-      }
-      const posterRaw = entry?.media$thumbnail?.url || '';
-      const poster = posterRaw && !BAD_POSTER_RE.test(posterRaw) ? posterRaw : '';
-      seenUrls.add(pageUrl);
-      items.push({ title, pageUrl, poster });
-    }
-    return true;
-  } catch (_) {
-    return false;
+function parseStructuredPayload(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return null;
+  const candidates = [raw];
+  // Blogger alt=json-in-script responses are JSONP: callback({...});
+  const openObject = raw.indexOf('{');
+  const openArray = raw.indexOf('[');
+  const start = [openObject, openArray].filter((n) => n >= 0).sort((a, b) => a - b)[0];
+  const endObject = raw.lastIndexOf('}');
+  const endArray = raw.lastIndexOf(']');
+  const end = Math.max(endObject, endArray);
+  if (start >= 0 && end >= start) candidates.push(raw.slice(start, end + 1));
+  for (const candidate of candidates) {
+    try { return JSON.parse(candidate); } catch (_) {}
   }
+  return null;
+}
+
+function addStructuredResult({ title, url, poster = '', aliases = [] }, target, query, seenUrls, items) {
+  const pageUrl = absoluteUrl(target, url);
+  if (!pageUrl || seenUrls.has(pageUrl)) return false;
+  const clean = cleanTitle(String(title || '').replace(/<[^>]*>/g, ' '), pageUrl);
+  if (!clean || JUNK_TITLE_RE.test(clean) || /^home$/i.test(clean)) return false;
+  if (query && !SearchEngine.titleMatch({ title: clean, aliases, pageUrl }, query).matched) return false;
+  const pathname = (() => { try { return new URL(pageUrl).pathname.replace(/\/+$/, ''); } catch (_) { return ''; } })();
+  if (!pathname || pathname === '/index.html' || /(category|tag|page\/\d+|wp-login|telegram|dmca|privacy|contact|search|actor|genre|author|feed)/i.test(pathname)) return false;
+  seenUrls.add(pageUrl);
+  items.push({ title: clean, pageUrl, poster: poster && !BAD_POSTER_RE.test(poster) ? (absoluteUrl(pageUrl, poster) || '') : '' });
+  return true;
+}
+
+function extractBloggerFeedEntries(rawText, target, seenUrls, query, strictMatch, items) {
+  const json = parseStructuredPayload(rawText);
+  const entries = json?.feed?.entry;
+  if (!Array.isArray(entries)) return false;
+  for (const entry of entries) {
+    const titleObj = entry?.title;
+    const rawTitle = (typeof titleObj === 'string' ? titleObj : titleObj?.$t) || titleObj?.value || '';
+    const links = Array.isArray(entry?.link) ? entry.link : [];
+    const alt = links.find((l) => l?.rel === 'alternate' && l?.href) || links.find((l) => l?.href);
+    const href = alt?.href || entry?.url || entry?.link || '';
+    const posterRaw = entry?.media$thumbnail?.url || entry?.media?.thumbnail || '';
+    addStructuredResult({ title: rawTitle, url: href, poster: posterRaw }, target, query, seenUrls, items);
+  }
+  return true;
+}
+
+function extractWordPressSearchEntries(rawText, target, query, seenUrls, items) {
+  const json = parseStructuredPayload(rawText);
+  const rows = Array.isArray(json) ? json
+    : [json?.results, json?.items, json?.data?.results, json?.data?.items].find(Array.isArray);
+  if (!Array.isArray(rows)) return false;
+  let recognized = true;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const titleValue = row.title && typeof row.title === 'object'
+      ? (row.title.rendered || row.title.text || '')
+      : (row.title || row.name || row.label || '');
+    const title = typeof titleValue === 'string' ? titleValue : String(titleValue || '');
+    const href = row.url || row.link || row.permalink || row.guid?.rendered || row.guid || '';
+    if (title && href) {
+      recognized = true;
+      addStructuredResult({
+        title,
+        url: href,
+        poster: row.featured_image_url || row.thumbnail || row.image || '',
+        aliases: row.aliases || row.alternate_titles || [],
+      }, target, query, seenUrls, items);
+    }
+  }
+  return recognized;
+}
+
+function extractAtomFeedEntries(rawText, target, query, seenUrls, items) {
+  const raw = String(rawText || '');
+  if (!/<(?:[\w.-]+:)?feed\b|<(?:[\w.-]+:)?entry\b/i.test(raw)) return false;
+  const $ = cheerio.load(raw, { xmlMode: true });
+  $('entry, item').each((_, el) => {
+    const $entry = $(el);
+    const title = $entry.find('title').first().text().trim();
+    const link = $entry.find('link[rel="alternate"]').first().attr('href') ||
+      $entry.find('link').first().attr('href') || $entry.find('link').first().text() ||
+      $entry.find('guid').first().text();
+    const poster = $entry.find('media\\:thumbnail').attr('url') || '';
+    if (title && link) addStructuredResult({ title, url: link, poster }, target, query, seenUrls, items);
+  });
+  return true;
+}
+
+function extractStructuredSearchEntries(rawText, target, query, seenUrls, items) {
+  const before = items.length;
+  const blogger = extractBloggerFeedEntries(rawText, target, seenUrls, query, false, items);
+  const wordpress = extractWordPressSearchEntries(rawText, target, query, seenUrls, items);
+  const atom = extractAtomFeedEntries(rawText, target, query, seenUrls, items);
+  return { recognized: blogger || wordpress || atom, added: items.length - before };
 }
 
 function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
@@ -665,6 +699,26 @@ function extractCandidateCards($, target, seenUrls, query, strictMatch, items) {
       '';
     addItem(anchor[0], anchor.attr('href'), heading);
     if (items.length >= 100) break;
+  }
+
+  if (query && items.length < 100) {
+    let baseOrigin = '';
+    try { baseOrigin = new URL(target).origin; } catch (_) {}
+    $('a[href]').each((_, el) => {
+      const $a = $(el);
+      const href = $a.attr('href') || '';
+      const text = ($a.attr('data-title') || $a.attr('title') || $a.attr('aria-label') || $a.text() || '')
+        .replace(/\s+/g, ' ').trim();
+      if (text.length < 3 || text.length > 180 || JUNK_TITLE_RE.test(text)) return;
+      const abs = absoluteUrl(target, href);
+      if (!abs) return;
+      try { if (baseOrigin && new URL(abs).origin !== baseOrigin) return; } catch (_) { return; }
+      const path = new URL(abs).pathname;
+      if (!path || path === '/' || /\.(?:jpe?g|png|gif|webp|css|js|pdf)$/i.test(path)) return;
+      if (/^\/(?:category|tag|page|search|actor|genre|author|feed|wp-json|wp-admin|wp-login|dmca|privacy|contact)\b/i.test(path)) return;
+      addItem(el, href, text);
+      if (items.length >= 100) return false;
+    });
   }
 
   if (!query && items.length < 30) {
@@ -808,7 +862,7 @@ async function searchSitemapIndex(siteId, baseUrl, query, seenUrls, items, probe
     }
   }
   scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
-  for (const row of scored.slice(0, 50)) {
+  for (const row of scored.slice(0, 15)) {
     items.push({ title: row.title, pageUrl: row.pageUrl, poster: row.poster });
   }
 }
@@ -872,7 +926,7 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
         ]),
       ];
 
-  for (const baseUrl of bases.slice(0, 2)) {
+  for (const baseUrl of bases.slice(0, 4)) {
     for (const sfx of suffixes) {
       const target = absoluteUrl(baseUrl, `/${baseSlug}${sfx}`);
       if (!target || seenUrls.has(target)) continue;
@@ -901,28 +955,29 @@ async function probeDirectSlugs(site, bases, query, seenUrls, items, probes) {
   }
 }
 
-async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive = false, broad = false } = {}) {
+async function searchSiteWithMeta(site, query = '', _depth = 0) {
   const searchStartedAt = Date.now();
-  const SEARCH_BUDGET_MS = Number(process.env.SEARCH_BUDGET_MS) || 18000;
+  const SEARCH_BUDGET_MS = DEFAULT_SEARCH_BUDGET_MS;
   const searchTimedOut = () => Date.now() - searchStartedAt >= SEARCH_BUDGET_MS;
+  const resolveTimeoutMs = Math.min(5000, Number(process.env.SEARCH_RESOLVE_TIMEOUT_MS) || 4500);
 
-  const resolvedBase = await withTimeout(resolver.resolve(site), 4500, 'resolve-timeout').catch(
+  const resolvedBase = await withTimeout(resolver.resolve(site), resolveTimeoutMs, 'resolve-timeout').catch(
     () => (site.seeds && site.seeds[0]) || ''
   );
-
+  const maxBases = Math.max(1, Math.min(12, Number(process.env.MAX_SEARCH_BASES) || 8));
   const bases = [];
   const seenOrigins = new Set();
-  for (const u of [resolvedBase, ...(site.seeds || [])]) {
-    const clean = String(u || '').replace(/\/+$/, '');
+  for (const value of [resolvedBase, ...(site.seeds || [])]) {
+    const clean = String(value || '').replace(/\/+$/, '');
     const originKey = normalizeOrigin(clean);
-    if (!clean || seenOrigins.has(originKey)) continue;
+    if (!clean || !originKey || seenOrigins.has(originKey)) continue;
     seenOrigins.add(originKey);
     bases.push(clean);
-    if (bases.length >= 2) break;
+    if (bases.length >= maxBases) break;
   }
 
-  const effectiveQuery = query && site.id === 'pikahd' ? normalizeAnimeQuery(query) || query : query;
-  const cacheKey = `${site.id}|${bases.join(',')}|${String(effectiveQuery).toLowerCase()}|d${_depth}|a${includeArchive?1:0}|b${broad?1:0}`;
+  const effectiveQuery = query && site.id === 'pikahd' ? normalizeAnimeQuery(query) || query : String(query || '').trim();
+  const cacheKey = `${site.id}|${bases.join(',')}|${effectiveQuery.toLowerCase()}|d${_depth}`;
   const cached = _searchCache.get(cacheKey);
   if (cached && Date.now() - cached.t < (cached.items.length ? SEARCH_TTL : SEARCH_EMPTY_TTL)) {
     return { items: cached.items, debug: { ...(cached.debug || {}), cacheHit: true } };
@@ -930,268 +985,165 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
 
   const items = [];
   const seenUrls = new Set();
-  const basePaths = site.searchPaths || ['/?s={q}'];
-  const paths = [...basePaths, '/?s={q}', '/search/{q}'].filter((p, i, arr) => arr.indexOf(p) === i);
   const probes = [];
   let hadAnySearchHtml = false;
   let rendererCalls = 0;
-  let feedHadEntries = false;
+  const paths = [...(site.searchPaths || []),
+    '/wp-json/wp/v2/search?search={q}&per_page=50',
+    '/wp-json/wp/v2/posts?search={q}&per_page=50',
+    '/?s={q}', '/search/{q}', '/feed/?s={q}']
+    .filter((path, index, all) => all.indexOf(path) === index);
 
-  const effectiveBases = site.id === 'dvdplay' ? bases.slice(0, 1) : bases;
-  for (const baseUrl of effectiveBases) {
-    if (searchTimedOut()) {
-      probes.push({ baseUrl, skipped: 'search-budget-exceeded' });
-      break;
-    }
-    const originKey = normalizeOrigin(baseUrl);
-    if (effectiveQuery && isHostWafBlocked(originKey)) {
-      probes.push({ baseUrl, statusCode: 403, reason: 'waf-host-cooldown', skipped: 'host-403-skip' });
-      continue;
-    }
-    const homeSigs = effectiveQuery ? await withTimeout(getHomeSignature(baseUrl), 3500, 'home-timeout').catch(() => new Set()) : new Set();
-    const candidateUrls = [];
-    if (effectiveQuery) {
-      const variants = buildQueryVariants(query || effectiveQuery, site.id);
-      for (const v of variants) {
-        const qEncoded = encodeURIComponent(v);
+  const targets = [];
+  if (effectiveQuery) {
+    const variants = buildQueryVariants(effectiveQuery, site.id);
+    const perBaseCap = Math.max(3, Math.min(16, Number(process.env.SEARCH_PATH_CAP) || 6));
+    for (const baseUrl of bases) {
+      let addedForBase = 0;
+      for (const variant of variants) {
+        const qEncoded = encodeURIComponent(variant);
         const qPlus = qEncoded.replace(/%20/g, '+');
-        const deadSet = _deadSearchPaths.get(normalizeOrigin(baseUrl));
-        for (const pat of paths) {
-          if (pat.includes('/search/') && deadSet && deadSet.has('/search/')) continue;
-          const q = pat.includes('do=search') ? qPlus : qEncoded;
-          const u = absoluteUrl(baseUrl, pat.replace('{q}', q));
-          if (u && !candidateUrls.includes(u)) candidateUrls.push(u);
+        for (const pattern of paths) {
+          const encoded = pattern.includes('do=search') ? qPlus : qEncoded;
+          const target = absoluteUrl(baseUrl, pattern.replace('{q}', encoded));
+          if (target && !targets.some((entry) => entry.target === target)) {
+            targets.push({ target, baseUrl, variant, isJsonFeed: /alt=json/i.test(pattern) });
+            addedForBase += 1;
+          }
+          if (addedForBase >= perBaseCap) break;
         }
+        if (addedForBase >= perBaseCap) break;
       }
-    } else {
-      candidateUrls.push(baseUrl);
-      if (_depth === 0) candidateUrls.push(`${baseUrl}/page/2/`);
     }
-
-    const searchPathCap = Math.max(3, Number(process.env.SEARCH_PATH_CAP) || 8);
-    const selectedTargets = candidateUrls.slice(0, effectiveQuery ? searchPathCap : 3);
-    const fetchedPages = new Array(selectedTargets.length);
-    const rendererSlots = Math.max(0, MAX_SEARCH_RENDERER_CALLS - rendererCalls);
-    await runPool(selectedTargets.map((target, index) => ({ target, index })), 4, async ({ target, index }) => {
-      if (searchTimedOut()) {
-        fetchedPages[index] = { target, skipped: 'search-budget-exceeded' };
-        return;
-      }
-      const isJsonFeed = target.includes('alt=json');
-      const allowRenderer = !isJsonFeed && index < rendererSlots;
-      try {
-        const response = await withTimeout(
-          fetchHtmlWithFallback(target, { renderJs: true, allowRenderer }),
-          4500,
-          'search-timeout'
-        );
-        fetchedPages[index] = { target, isJsonFeed, ...response };
-      } catch (err) {
-        fetchedPages[index] = { target, error: err.message };
-      }
-    });
-
-    for (const page of fetchedPages) {
-      if (!page) continue;
-      const { target, html, reason, rendererUsed, isJsonFeed, error, skipped } = page;
-      if (skipped) {
-        probes.push({ target, skipped });
-        continue;
-      }
-      if (error) {
-        const is403 = /status code 403|403/i.test(String(error));
-        if (is403 && !rendererUsed) {
-          markHostWafBlocked(originKey);
-          probes.push({ target, statusCode: 403, error, skipped: 'waf-403-abort-host' });
-          break;
-        }
-        probes.push({ target, error });
-        continue;
-      }
-      if (rendererUsed) rendererCalls += 1;
-
-      if (!html) {
-        const is403 = /403|waf/i.test(String(reason || ''));
-        if (is403 && !rendererUsed) {
-          markHostWafBlocked(originKey);
-          probes.push({ target, statusCode: 403, htmlLen: 0, reason, rendererUsed, skipped: 'waf-403-abort-host' });
-          break;
-        }
-        probes.push({ target, htmlLen: 0, reason, rendererUsed, skipped: 'empty-html' });
-        continue;
-      }
-
-      hadAnySearchHtml = true;
-
-      if (isJsonFeed) {
-        const before = items.length;
-        const okFeed = extractBloggerFeedEntries(html, target, seenUrls, effectiveQuery, false, items);
-        const feedCount = okFeed ? items.length - before : 0;
-        if (feedCount > 0) feedHadEntries = true;
-        probes.push({ target, htmlLen: html.length, reason, rendererUsed, rawCards: feedCount, feed: true });
-        continue;
-      }
-
-      if (site.id === 'movienation' && feedHadEntries && items.length === 0) {
-        probes.push({ target, htmlLen: html.length, reason, rendererUsed: false, skipped: 'feed-already-checked' });
-        continue;
-      }
-
-      const $ = cheerio.load(String(html));
-      const rawCards = [];
-      extractCandidateCards($, target, new Set(), '', false, rawCards);
-
-      const overlap =
-        effectiveQuery && homeSigs.size > 0 && rawCards.length > 0
-          ? rawCards.slice(0, 12).filter((c) => homeSigs.has(c.pageUrl)).length
-          : 0;
-      const anyQueryHit = effectiveQuery
-        ? rawCards.some((c) => matchesQuery(c.title, c.pageUrl, effectiveQuery, { strict: false }))
-        : true;
-      const explicitNoResults = Boolean(effectiveQuery) && hasExplicitNoResultsMarker($, html);
-      const highOverlap =
-        Boolean(effectiveQuery) &&
-        rawCards.length >= 6 &&
-        overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
-      if ((page.statusCode === 404 || /status code 404/i.test(String(reason || ''))) && /\/search\//i.test(target)) {
-        const set = _deadSearchPaths.get(originKey) || new Set();
-        set.add('/search/');
-        _deadSearchPaths.set(originKey, set);
-      }
-      const isStaticFeedDump =
-        Boolean(effectiveQuery) &&
-        !anyQueryHit &&
-        rawCards.length >= 6 &&
-        highOverlap;
-      const isSoft200Fallback =
-        Boolean(effectiveQuery) &&
-        !anyQueryHit &&
-        (rawCards.length === 0 || isStaticFeedDump || (explicitNoResults && highOverlap));
-
-      probes.push({
-        target,
-        statusCode: page.statusCode || 200,
-        htmlLen: html.length,
-        reason,
-        rendererUsed,
-        rawCards: rawCards.length,
-        overlap,
-        anyQueryHit,
-        explicitNoResults,
-        fallbackFeed: isSoft200Fallback,
-        skipped: isSoft200Fallback ? 'fallback-feed' : null,
-      });
-
-      if (isSoft200Fallback || rawCards.length === 0) continue;
-
-      const before = items.length;
-      extractCandidateCards($, target, seenUrls, effectiveQuery, false, items);
-      if (items.length === before && effectiveQuery && rawCards.length > 0 && !explicitNoResults) {
-        const qNorm = SearchEngine.compactTitle(effectiveQuery);
-        const loose = rawCards.filter((c) => {
-          const hay = SearchEngine.compactTitle(`${c.title} ${c.pageUrl}`);
-          return qNorm.length >= 3 && hay.includes(qNorm);
-        });
-        for (const c of loose.slice(0, 12)) {
-          if (seenUrls.has(c.pageUrl)) continue;
-          let isHome = /^home$/i.test(String(c.title || '').trim());
-          try {
-            const p = new URL(c.pageUrl).pathname.replace(/\/+$/, '');
-            if (p === '' || p === '/index.html') isHome = true;
-          } catch (_) {}
-          if (isHome) continue;
-          seenUrls.add(c.pageUrl);
-          items.push(c);
-        }
-      }
+  } else {
+    for (const baseUrl of bases) {
+      targets.push({ target: baseUrl, baseUrl, variant: '', isJsonFeed: false });
+      if (_depth === 0) targets.push({ target: `${baseUrl}/page/2/`, baseUrl, variant: '', isJsonFeed: false });
     }
   }
 
-  if (effectiveQuery && (items.length === 0 || includeArchive || broad) && _depth === 0 && !searchTimedOut()) {
-    const archiveBase = effectiveBases[0] || resolvedBase;
-    const archivePaths = [
-      `${archiveBase}/?paged=2`,
-      `${archiveBase}/?page=2`,
-      `${archiveBase}/page/2/`,
-      `${archiveBase}/page/3/`,
-      `${archiveBase}/category/movies/`,
-      `${archiveBase}/category/series/`,
-      `${archiveBase}/tag/${encodeURIComponent(effectiveQuery.toLowerCase().replace(/\s+/g, '-'))}/`,
-    ];
-    const seenRangeSigs = new Set();
-    const homeSigKey = `${normalizeOrigin(archiveBase)}|home`;
-    const cachedHomeSig = _feedRangeSig.get(homeSigKey);
-    if (cachedHomeSig) seenRangeSigs.add(cachedHomeSig);
+  const requestTimeoutMs = Math.max(2500, Math.min(8000, Number(process.env.SEARCH_REQUEST_TIMEOUT_MS) || 4500));
+  const concurrency = Math.max(2, Math.min(24, Number(process.env.SEARCH_CONCURRENCY) || 14));
+  const rendererTargetIndexes = new Set();
+  let renderSlots = MAX_SEARCH_RENDERER_CALLS;
+  for (let i = 0; i < targets.length && renderSlots > 0; i += 1) {
+    if (!targets[i].isJsonFeed) {
+      rendererTargetIndexes.add(i);
+      renderSlots -= 1;
+    }
+  }
 
-    await runPool(archivePaths.slice(0, includeArchive || broad ? 6 : 3), 3, async (archUrl) => {
-      if (searchTimedOut()) return;
-      try {
-        const res = await withTimeout(
-          fetchHtmlWithFallback(archUrl, { renderJs: false, allowRenderer: false }),
-          4500,
-          'archive-timeout'
-        );
-        if (!res.html) return;
-        const $a = cheerio.load(String(res.html));
-        const rawArch = [];
-        extractCandidateCards($a, archUrl, new Set(), '', false, rawArch);
-        const sig = feedRangeSignature(rawArch);
-        if (sig && seenRangeSigs.has(sig)) {
-          probes.push({ target: archUrl, statusCode: res.statusCode || 200, reason: res.reason, fallback: 'archive-pagination', fallbackFeed: true, skipped: 'duplicate-feed-range' });
-          return;
-        }
-        if (sig) seenRangeSigs.add(sig);
-        const archItems = [];
-        extractCandidateCards($a, archUrl, seenUrls, effectiveQuery, false, archItems);
-        for (const it of archItems) {
-          if (!seenUrls.has(it.pageUrl)) {
-            seenUrls.add(it.pageUrl);
-            items.push({ ...it, isArchive: true });
-          }
-        }
-        probes.push({ target: archUrl, statusCode: res.statusCode || 200, reason: res.reason, fallback: 'archive-pagination', matched: archItems.length });
-      } catch (_) {}
+  const fetchedPages = new Array(targets.length);
+  await runPool(targets.map((entry, index) => ({ ...entry, index })), concurrency, async (entry) => {
+    if (searchTimedOut()) {
+      fetchedPages[entry.index] = { ...entry, skipped: 'search-budget-exceeded' };
+      return;
+    }
+    try {
+      const response = await withTimeout(
+        fetchHtmlWithFallback(entry.target, { renderJs: true, allowRenderer: rendererTargetIndexes.has(entry.index), timeoutMs: requestTimeoutMs }),
+        requestTimeoutMs,
+        'search-request-timeout'
+      );
+      fetchedPages[entry.index] = { ...entry, ...response };
+    } catch (err) {
+      fetchedPages[entry.index] = { ...entry, error: err.message || 'search-request-failed' };
+    }
+  });
+
+  for (const page of fetchedPages) {
+    if (!page) continue;
+    const { target, baseUrl, html, reason, rendererUsed, status, contentType, error, skipped } = page;
+    if (skipped) { probes.push({ target, baseUrl, skipped }); continue; }
+    if (error) { probes.push({ target, baseUrl, error }); continue; }
+    if (rendererUsed) rendererCalls += 1;
+    if (!html) {
+      probes.push({ target, baseUrl, htmlLen: 0, reason, status, contentType, rendererUsed, skipped: 'empty-html' });
+      continue;
+    }
+    hadAnySearchHtml = true;
+
+    const beforeStructured = items.length;
+    const structured = extractStructuredSearchEntries(html, target, effectiveQuery, seenUrls, items);
+    if (structured.recognized) {
+      probes.push({
+        target, baseUrl, htmlLen: html.length, reason, status, contentType, rendererUsed,
+        parser: 'structured', rawCards: structured.added, added: items.length - beforeStructured,
+      });
+      continue;
+    }
+
+    const $ = cheerio.load(String(html));
+    const rawCards = [];
+    extractCandidateCards($, target, new Set(), '', false, rawCards);
+    const explicitNoResults = Boolean(effectiveQuery) && hasExplicitNoResultsMarker($, html);
+    const before = items.length;
+    // A no-results phrase can appear in a site's footer or widget even when
+    // actual result cards exist. Candidate title matching is the safer filter.
+    extractCandidateCards($, target, seenUrls, effectiveQuery, false, items);
+
+    // Some CMS search templates expose title anchors without the card classes
+    // used by the original provider parser. The generic same-origin anchor pass
+    // above handles those while retaining strict title matching.
+    probes.push({
+      target, baseUrl, htmlLen: html.length, reason, status, contentType, rendererUsed,
+      parser: 'html', rawCards: rawCards.length, explicitNoResults,
+      added: items.length - before,
     });
   }
 
   if (effectiveQuery && items.length === 0 && _depth === 0 && !searchTimedOut()) {
-    if (site.id === 'pikahd') {
-      await withTimeout(searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 6000, 'pikahd-fallback-budget').catch(() => {});
-      if (items.length === 0 && !searchTimedOut()) {
-        await withTimeout(probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes), 4500, 'slug-budget').catch(() => {});
+    const fallbackBases = bases.slice(0, Math.min(4, bases.length));
+    await runPool(fallbackBases, 4, async (baseUrl) => {
+      if (searchTimedOut()) return;
+      try {
+        if (site.id === 'pikahd') {
+          await withTimeout(searchPikaHdFallback(baseUrl, effectiveQuery, seenUrls, items, probes), 5200, 'pikahd-fallback-budget');
+        } else if (site.id === 'katmoviehd') {
+          await withTimeout(searchKatMovieHdFallback(baseUrl, effectiveQuery, seenUrls, items, probes), 5200, 'kmhd-fallback-budget');
+        } else {
+          await withTimeout(searchGenericSitemapFallback(site.id, baseUrl, effectiveQuery, seenUrls, items, probes), 5200, `${site.id}-sitemap-budget`);
+        }
+      } catch (err) {
+        probes.push({ baseUrl, fallbackError: err.message || 'fallback-failed' });
       }
-    } else if (site.id === 'katmoviehd') {
-      await withTimeout(searchKatMovieHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 5500, 'kmhd-fallback-budget').catch(() => {});
-    } else {
-      await withTimeout(searchGenericSitemapFallback(site.id, bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 5000, 'sitemap-budget').catch(() => {});
-      if (items.length === 0 && !searchTimedOut()) {
-        await withTimeout(probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes), 4000, 'slug-budget').catch(() => {});
-      }
+    });
+    if (items.length === 0 && !searchTimedOut() && site.id !== 'katmoviehd') {
+      await withTimeout(probeDirectSlugs(site, bases, effectiveQuery, seenUrls, items, probes), 4500, 'slug-budget').catch((err) => {
+        probes.push({ fallback: 'direct-slug', error: err.message || 'slug-failed' });
+      });
     }
   }
 
-  if (effectiveQuery && items.length === 0 && _depth === 0 && hadAnySearchHtml && site.id !== 'pikahd' && site.id !== 'katmoviehd' && !searchTimedOut()) {
+  if (effectiveQuery && items.length === 0 && _depth === 0 && hadAnySearchHtml && !searchTimedOut()) {
     const recent = await withTimeout(searchSite(site, '', 1), 4500, 'recent-timeout').catch(() => []);
-    for (const it of recent) {
-      if (!seenUrls.has(it.pageUrl) && matchesQuery(it.title, it.pageUrl, effectiveQuery, { strict: false })) {
-        seenUrls.add(it.pageUrl);
-        items.push(it);
+    for (const item of recent) {
+      if (!seenUrls.has(item.pageUrl) && matchesQuery(item.title, item.pageUrl, effectiveQuery, { strict: false })) {
+        seenUrls.add(item.pageUrl);
+        items.push(item);
       }
     }
   }
 
   const filteredItems = effectiveQuery
-    ? items.filter((it) => {
-        if (/^\s*home\s*$/i.test(String(it.title || ''))) return false;
+    ? items.filter((item) => {
+        if (/^\s*home\s*$/i.test(String(item.title || ''))) return false;
         try {
-          const p = new URL(it.pageUrl).pathname.replace(/\/+$/, '');
-          if (p === '' || p === '/index.html') return false;
-        } catch (_) {}
+          const pathname = new URL(item.pageUrl).pathname.replace(/\/+$/, '');
+          if (!pathname || pathname === '/index.html') return false;
+        } catch (_) { return false; }
         return true;
       })
     : items;
 
-  const debug = { siteId: site.id, query: effectiveQuery, resolvedBase, bases, rendererCalls, cacheHit: false, probes };
+  const failedRequests = probes.filter((probe) => probe.error || probe.fallbackError || (probe.htmlLen === 0 && probe.reason)).length;
+  const debug = {
+    siteId: site.id, query: effectiveQuery, resolvedBase, bases,
+    basesAttempted: bases.length, targetsAttempted: targets.length,
+    rendererCalls, cacheHit: false, failedRequests,
+    status: filteredItems.length ? 'matched' : (failedRequests === probes.length && probes.length ? 'unavailable' : 'no-results'),
+    probes,
+  };
   _searchCache.set(cacheKey, { t: Date.now(), items: filteredItems, debug });
   return { items: filteredItems, debug };
 }
@@ -1684,5 +1636,7 @@ module.exports = {
   isBlockedUrl,
   isImageOrProxyUrl,
   fetchHtmlWithFallback,
+  extractStructuredSearchEntries,
+  extractCandidateCards,
   http,
 };

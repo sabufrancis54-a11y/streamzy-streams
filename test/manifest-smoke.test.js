@@ -62,7 +62,7 @@ test('server manifest advertises combined search catalogs and all configured sou
   const res = { setHeader() {}, json(value) { payload = value; } };
   await manifestHandler({ protocol: 'https', headers: {}, get: () => 'test.local' }, res);
 
-  assert.equal(payload.version, '4.8.0');
+  assert.equal(payload.version, '4.8.1');
   assert(payload.catalogs.some((c) => c.id === 'streamzy_global_movie' && c.type === 'movie'));
   assert(payload.catalogs.some((c) => c.id === 'streamzy_global_series' && c.type === 'series'));
   assert(payload.catalogs.find((c) => c.id === 'streamzy_global_movie').extraSupported.includes('search'));

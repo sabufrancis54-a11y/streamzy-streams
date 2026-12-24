@@ -28,21 +28,25 @@ function saveCache(c) {
 async function probe(url) {
   try {
     const res = await axios.get(url, {
-      timeout: 8000,
+      timeout: Number(process.env.DOMAIN_PROBE_TIMEOUT_MS) || 4500,
       maxRedirects: 6,
+      maxContentLength: 2 * 1024 * 1024,
       validateStatus: () => true,
-      headers: { 'User-Agent': UA },
+      headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8' },
     });
-    const finalUrl =
-      res.request?.res?.responseUrl ||
-      res.request?._redirectable?._currentUrl ||
-      url;
+    const finalUrl = res.request?.res?.responseUrl || res.request?._redirectable?._currentUrl || url;
+    const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
+    const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
     let origin = null;
     try { origin = new URL(finalUrl).origin; } catch (_) {}
-    const ok = res.status >= 200 && res.status < 400 && !!origin;
-    return { ok, origin, status: res.status, serverError: res.status >= 500 };
+    const challenge = /just a moment|checking your browser|cf-browser-verification|captcha|verify you are human|access denied/i.test(body.slice(0, 16000));
+    const ok = res.status >= 200 && res.status < 400 && !!origin && !challenge && body.length > 20;
+    return {
+      ok, origin, status: res.status, contentType,
+      reason: challenge ? 'challenge-page' : (res.status < 200 || res.status >= 400 ? `http-status-${res.status}` : (!body.length ? 'empty-body' : 'ok')),
+    };
   } catch (err) {
-    return { ok: false, error: err.message, serverError: false };
+    return { ok: false, reason: err.message || 'probe-failed', error: err.message };
   }
 }
 
@@ -57,45 +61,41 @@ function extractDomains(text) {
 async function resolve(site) {
   const now = Date.now();
   const cooled = _failUntil.get(site.id);
-  if (cooled && now < cooled.until) {
-    return cooled.base || (site.seeds && site.seeds[0]) || '';
-  }
+  if (cooled && now < cooled.until) return cooled.base || (site.seeds && site.seeds[0]) || '';
 
   const cache = loadCache();
   const cached = cache[site.id];
-  if (cached && now - cached.t < CACHE_TTL && cached.base) {
-    return cached.base;
-  }
+  if (cached && now - cached.t < CACHE_TTL && cached.base) return cached.base;
 
-  const candidates = [...(cached?.base ? [cached.base] : []), ...(site.seeds || [])];
-  for (const seed of candidates) {
-    const p = await probe(seed);
-    if (p.ok && p.origin) {
-      cache[site.id] = { base: p.origin, t: now };
-      saveCache(cache);
-      _failUntil.delete(site.id);
-      return p.origin;
-    }
+  const candidates = [...new Set([...(cached?.base ? [cached.base] : []), ...(site.seeds || [])].filter(Boolean))];
+  const probeLimit = Math.max(1, Math.min(12, Number(process.env.MAX_DOMAIN_PROBES) || 8));
+  const selected = candidates.slice(0, probeLimit);
+  const checks = await Promise.all(selected.map(async (seed) => ({ seed, result: await probe(seed) })));
+  const winner = checks.find((entry) => entry.result.ok && entry.result.origin);
+  if (winner) {
+    cache[site.id] = { base: winner.result.origin, t: now, status: winner.result.status };
+    saveCache(cache);
+    _failUntil.delete(site.id);
+    return winner.result.origin;
   }
 
   if (site.mirrorsUrl) {
     try {
       const r = await axios.get(site.mirrorsUrl, { timeout: 7000, headers: { 'User-Agent': UA } });
-      for (const host of extractDomains(r.data)) {
-        const p = await probe(`https://${host}`);
-        if (p.ok && p.origin) {
-          cache[site.id] = { base: p.origin, t: now };
-          saveCache(cache);
-          _failUntil.delete(site.id);
-          return p.origin;
-        }
+      const hosts = extractDomains(r.data).slice(0, probeLimit);
+      const mirrorChecks = await Promise.all(hosts.map(async (host) => ({ host, result: await probe(`https://${host}`) })));
+      const mirrorWinner = mirrorChecks.find((entry) => entry.result.ok && entry.result.origin);
+      if (mirrorWinner) {
+        cache[site.id] = { base: mirrorWinner.result.origin, t: now, status: mirrorWinner.result.status };
+        saveCache(cache);
+        _failUntil.delete(site.id);
+        return mirrorWinner.result.origin;
       }
     } catch (_) {}
   }
 
-  const had500 = /mallumv\.live/i.test((site.seeds || []).join(' '));
   const fallback = cached?.base || (site.seeds && site.seeds[0]) || '';
-  _failUntil.set(site.id, { until: now + (had500 ? 180 * 1000 : 60 * 1000), base: fallback });
+  _failUntil.set(site.id, { until: now + 60 * 1000, base: fallback });
   return fallback;
 }
 

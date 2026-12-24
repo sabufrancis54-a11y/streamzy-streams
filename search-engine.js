@@ -22,6 +22,8 @@ const YEAR_RE = /\b(?:19|20)\d{2}\b/g;
 function asciiFold(value) {
   return String(value ?? '')
     .normalize('NFKD')
+    // Fold accents on Latin letters without erasing meaningful marks in
+    // Japanese, Arabic, Indic and other writing systems.
     .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
     .replace(/[’']/g, '')
     .replace(/&/g, ' and ')
@@ -46,6 +48,9 @@ function tokens(value) {
   const result = normalizeTitle(value)
     .split(' ')
     .filter((token) => (token.length >= 2 || /[^\x00-\x7F]/u.test(token)) && !STOP_WORDS.has(token) && !RELEASE_NOISE.has(token));
+  // A trailing language qualifier is commonly used as a search modifier. Only
+  // strip it when there are at least two other title words, preserving titles
+  // such as "Hindi Medium" and "English Vinglish".
   while (result.length > 2 && LANGUAGE_WORDS.has(result[result.length - 1])) result.pop();
   return result;
 }
@@ -54,8 +59,14 @@ function collectCandidateTitles(candidate) {
   if (typeof candidate === 'string') return [candidate];
   if (!candidate || typeof candidate !== 'object') return [];
   const fields = [
-    candidate.title, candidate.name, candidate.originalTitle, candidate.original_title,
-    candidate.label, candidate.pageTitle, candidate.page_title, candidate.slug,
+    candidate.title,
+    candidate.name,
+    candidate.originalTitle,
+    candidate.original_title,
+    candidate.label,
+    candidate.pageTitle,
+    candidate.page_title,
+    candidate.slug,
   ];
   for (const field of ['aliases', 'aka', 'alternativeTitles', 'alternateTitles', 'akaTitles']) {
     const value = candidate[field];
@@ -105,31 +116,36 @@ function extractYear(value) {
   return match ? match[0] : '';
 }
 
-function titleMatch(candidate, query, { includeArchive = false, broad = false } = {}) {
+function titleMatch(candidate, query) {
   const queryText = String(query ?? '').trim();
   const qTokens = tokens(queryText);
   const compactQuery = compactTitle(queryText);
   if (!queryText || (!qTokens.length && compactQuery.length < 2)) {
     return { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'empty-query' };
   }
+
   const candidateTitles = collectCandidateTitles(candidate);
   if (candidate && typeof candidate === 'object' && candidate.pageUrl) {
     try {
       const last = new URL(candidate.pageUrl).pathname.split('/').filter(Boolean).pop() || '';
-      candidateTitles.push(decodeURIComponent(last).replace(/^page-\d+-+/i, '').replace(/\.(?:html?|php|aspx?)$/i, '').replace(/[-_]+/g, ' '));
+      candidateTitles.push(decodeURIComponent(last).replace(/\.(?:html?|php|aspx?)$/i, '').replace(/[-_]+/g, ' '));
     } catch (_) {}
   }
   if (!candidateTitles.length) return { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'no-title' };
 
   let best = { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'no-match' };
   const queryYear = extractYear(queryText);
-  const isArchiveCandidate = Boolean(candidate && typeof candidate === 'object' && candidate.isArchive);
+
   for (const title of candidateTitles) {
     const normalized = normalizeTitle(title);
     const candidateCompact = normalized.replace(/\s+/g, '');
     const cTokens = tokens(title);
     const normalizedQuery = normalizeTitle(queryText);
     const joinedQueryTokens = qTokens.join('');
+
+    // Match exact normalized phrases, or a joined provider token such as
+    // "raygunn" for the two query tokens "ray" + "gunn". Avoid arbitrary
+    // substring matches that could accept a different title like "Gunners".
     const phraseInTitle = normalizedQuery.length >= 3 && ` ${normalized} `.includes(` ${normalizedQuery} `);
     const joinedTokenMatch = qTokens.length >= 2 && cTokens.some((token) => token === joinedQueryTokens);
     const compactTokenMatch = candidateCompact === compactQuery || joinedTokenMatch;
@@ -164,38 +180,18 @@ function titleMatch(candidate, query, { includeArchive = false, broad = false } 
     }
 
     const required = qTokens.length <= 2 ? qTokens.length : Math.max(2, Math.ceil(qTokens.length * 0.65));
-    let matched = qTokens.length === 0
+    const matched = qTokens.length === 0
       ? (compactPhraseMatch || compactTokenMatch)
       : hits >= required && coverage >= (qTokens.length <= 2 ? 1 : 0.65);
-
-    let tier = 'primary';
-    if (!matched && (includeArchive || broad) && qTokens.length >= 2 && hits >= 1) {
-      const longestToken = qTokens.slice().sort((a, b) => b.length - a.length)[0] || '';
-      const hasStrongToken = cTokens.some((t) => t === longestToken || (longestToken.length >= 5 && t.startsWith(longestToken)));
-      if (hasStrongToken && (broad || isArchiveCandidate)) {
-        matched = true;
-        tier = isArchiveCandidate ? 'archive' : 'broad';
-      }
-    }
 
     const candidateYear = extractYear(title);
     let yearAdjustment = 0;
     if (queryYear && candidateYear) yearAdjustment = queryYear === candidateYear ? 2 : -1.5;
     const exactPhraseBonus = compactPhraseMatch || compactTokenMatch ? 5 : 0;
-    const tierPenalty = tier === 'primary' ? 0 : tier === 'archive' ? -1.5 : -2.5;
-    const score = (tokenScore * 3) + exactPhraseBonus + yearAdjustment + tierPenalty - Math.max(0, cTokens.length - qTokens.length) * 0.08;
+    const score = (tokenScore * 3) + exactPhraseBonus + yearAdjustment - Math.max(0, cTokens.length - qTokens.length) * 0.08;
 
     if ((matched && !best.matched) || (matched === best.matched && score > best.score)) {
-      best = {
-        matched,
-        score,
-        coverage,
-        hits,
-        total: qTokens.length,
-        tier,
-        reason: matched ? (tier === 'primary' ? 'title-match' : `${tier}-match`) : 'insufficient-overlap',
-        title,
-      };
+      best = { matched, score, coverage, hits, total: qTokens.length, reason: matched ? 'title-match' : 'insufficient-overlap', title };
     }
   }
   return best;
@@ -209,15 +205,15 @@ function canonicalKey(candidate) {
   return `${normalized}|${year}`;
 }
 
-function rankCandidates(candidates, query, opts = {}) {
+function rankCandidates(candidates, query) {
   return (Array.isArray(candidates) ? candidates : [])
-    .map((candidate) => ({ candidate, ...titleMatch(candidate, query, opts) }))
+    .map((candidate) => ({ candidate, ...titleMatch(candidate, query) }))
     .filter((entry) => entry.matched)
     .sort((a, b) => b.score - a.score || String(a.candidate.title || a.candidate.name || '').localeCompare(String(b.candidate.title || b.candidate.name || '')));
 }
 
-function dedupeCandidates(candidates, query, opts = {}) {
-  const ranked = rankCandidates(candidates, query, opts);
+function dedupeCandidates(candidates, query) {
+  const ranked = rankCandidates(candidates, query);
   const output = [];
   const seenUrls = new Set();
   const seenTitles = new Set();
@@ -239,6 +235,12 @@ function dedupeCandidates(candidates, query, opts = {}) {
 }
 
 module.exports = {
-  normalizeTitle, compactTitle, tokens, titleMatch,
-  rankCandidates, dedupeCandidates, canonicalKey, extractYear,
+  normalizeTitle,
+  compactTitle,
+  tokens,
+  titleMatch,
+  rankCandidates,
+  dedupeCandidates,
+  canonicalKey,
+  extractYear,
 };

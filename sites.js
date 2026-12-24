@@ -33,7 +33,7 @@ module.exports = [
       'https://mallumv.to',
       'https://mallumv.fyi',
     ],
-    searchPaths: ['/search.php?q={q}', '/search/{q}', '/?s={q}'],
+    searchPaths: ['/search.php?q={q}', '/search/{q}', '/?s={q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -46,7 +46,7 @@ module.exports = [
       'https://dvdplay.site',
       'https://dvdplay.xyz',
     ],
-    searchPaths: ['/?s={q}', '/search/{q}'],
+    searchPaths: ['/?s={q}', '/search/{q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -60,7 +60,9 @@ module.exports = [
       'https://movienation.lol',
     ],
     searchPaths: [
-      '/feeds/posts/summary?alt=json&q={q}&max-results=25',
+      '/feeds/posts/summary?alt=json&q={q}&max-results=50',
+      '/feeds/posts/default?alt=json&q={q}&max-results=50',
+      '/feeds/posts/summary?alt=json-in-script&callback=streamzyFeed&q={q}&max-results=50',
       '/search?q={q}',
       '/?s={q}',
     ],
@@ -76,7 +78,7 @@ module.exports = [
       'https://pikahd.co',
       'https://www.pikahd.co',
     ],
-    searchPaths: ['/?s={q}', '/search?q={q}'],
+    searchPaths: ['/?s={q}', '/search?q={q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
     embedHosts: SHARED_EMBED_HOSTS,
   },
   {
@@ -88,7 +90,7 @@ module.exports = [
       'https://katmoviehd.ms',
       'https://katmoviehd.fi',
     ],
-    searchPaths: ['/?s={q}', '/search/{q}'],
+    searchPaths: ['/?s={q}', '/search/{q}', '/wp-json/wp/v2/search?search={q}&per_page=50'],
     embedHosts: KATMOVIEHD_EMBED_HOSTS,
   },
 ];
