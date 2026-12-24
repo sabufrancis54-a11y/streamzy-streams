@@ -171,7 +171,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '5.0.0',
+    version: '5.1.0',
     name: 'Streamzy Streams',
     description: 'Global title search across configured movie, series and anime metadata catalogs.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -562,13 +562,13 @@ function curateStreams(
     if (!target || isBlockedUrl(target) || /\/sliderr?\//i.test(target)) continue;
 
     const kind = classifyStreamKind(s);
-    // v5.0.0: keep EXT/RESOLVE mirrors alongside DIRECT/PROXY streams
+    // v5.1.0: keep EXT/RESOLVE mirrors alongside DIRECT/PROXY streams
 
     const key = `${s.sourceSite || ''}|${kind}|${normalizeStreamTargetKey(target)}`;
     if (seen.has(key)) continue;
 
     const releaseLine = (s.releaseTitle || s.title || '').split('\n')[0].trim();
-// v5.0.0: do not cap perReleaseKind to 1 so all mirrors are preserved
+// v5.1.0: do not cap perReleaseKind to 1 so all mirrors are preserved
 
     seen.add(key);
     deduped.push(s);
@@ -729,7 +729,7 @@ async function extractFromImdbId(rawId, type) {
               const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
               for (const s of streams) {
-                // v5.0.0: retain all streams from matched pages without dropping on releaseTitle mismatch
+                // v5.1.0: retain all streams from matched pages without dropping on releaseTitle mismatch
                 // year is soft preference only — do not drop streams when year text differs
 
                 siteStreams.push({
@@ -1272,7 +1272,7 @@ app.get('/', (req, res) => {
         ${logo ? `<img src="${logo}" alt="logo"/>` : ''}
         <div>
           <h1>Streamzy Streams</h1>
-          <div class="sub">v5.0.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
+          <div class="sub">v5.1.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
         </div>
       </div>
 

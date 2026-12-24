@@ -262,21 +262,24 @@ function extractJsonLdMetadata(html, pageUrl) {
 }
 
 function unpackPackerJs(html) {
-  const chunks = [String(html || '')];
+  const raw = String(html || '');
+  const chunks = [raw];
   const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)/g;
   let m;
   let count = 0;
-  while ((m = re.exec(html)) !== null && count < 6) {
+  while ((m = re.exec(raw)) !== null && count < 6) {
     count += 1;
-    let payload = m[1];
-    const radix = Number(m[2]) || 36;
-    const syms = m[4].split('|');
-    for (let i = syms.length - 1; i >= 0; i -= 1) {
-      if (!syms[i]) continue;
-      const token = i.toString(radix);
-      payload = payload.replace(new RegExp(`\\b${token}\\b`, 'g'), syms[i]);
-    }
-    chunks.push(payload);
+    try {
+      let payload = m[1];
+      const radix = Math.min(36, Math.max(2, Number(m[2]) || 36));
+      const syms = m[4].split('|');
+      for (let i = syms.length - 1; i >= 0; i -= 1) {
+        if (!syms[i]) continue;
+        const token = i.toString(radix);
+        payload = payload.replace(new RegExp(`\\b${token}\\b`, 'g'), syms[i]);
+      }
+      chunks.push(payload);
+    } catch (_) {}
   }
   return chunks.join('\n');
 }
