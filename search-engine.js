@@ -22,8 +22,6 @@ const YEAR_RE = /\b(?:19|20)\d{2}\b/g;
 function asciiFold(value) {
   return String(value ?? '')
     .normalize('NFKD')
-    // Fold accents on Latin letters without erasing meaningful marks in
-    // Japanese, Arabic, Indic and other writing systems.
     .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
     .replace(/[’']/g, '')
     .replace(/&/g, ' and ')
@@ -48,9 +46,6 @@ function tokens(value) {
   const result = normalizeTitle(value)
     .split(' ')
     .filter((token) => (token.length >= 2 || /[^\x00-\x7F]/u.test(token)) && !STOP_WORDS.has(token) && !RELEASE_NOISE.has(token));
-  // A trailing language qualifier is commonly used as a search modifier. Only
-  // strip it when there are at least two other title words, preserving titles
-  // such as "Hindi Medium" and "English Vinglish".
   while (result.length > 2 && LANGUAGE_WORDS.has(result[result.length - 1])) result.pop();
   return result;
 }
@@ -59,14 +54,8 @@ function collectCandidateTitles(candidate) {
   if (typeof candidate === 'string') return [candidate];
   if (!candidate || typeof candidate !== 'object') return [];
   const fields = [
-    candidate.title,
-    candidate.name,
-    candidate.originalTitle,
-    candidate.original_title,
-    candidate.label,
-    candidate.pageTitle,
-    candidate.page_title,
-    candidate.slug,
+    candidate.title, candidate.name, candidate.originalTitle, candidate.original_title,
+    candidate.label, candidate.pageTitle, candidate.page_title, candidate.slug,
   ];
   for (const field of ['aliases', 'aka', 'alternativeTitles', 'alternateTitles', 'akaTitles']) {
     const value = candidate[field];
@@ -123,7 +112,6 @@ function titleMatch(candidate, query) {
   if (!queryText || (!qTokens.length && compactQuery.length < 2)) {
     return { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'empty-query' };
   }
-
   const candidateTitles = collectCandidateTitles(candidate);
   if (candidate && typeof candidate === 'object' && candidate.pageUrl) {
     try {
@@ -135,17 +123,12 @@ function titleMatch(candidate, query) {
 
   let best = { matched: false, score: 0, coverage: 0, hits: 0, total: qTokens.length, reason: 'no-match' };
   const queryYear = extractYear(queryText);
-
   for (const title of candidateTitles) {
     const normalized = normalizeTitle(title);
     const candidateCompact = normalized.replace(/\s+/g, '');
     const cTokens = tokens(title);
     const normalizedQuery = normalizeTitle(queryText);
     const joinedQueryTokens = qTokens.join('');
-
-    // Match exact normalized phrases, or a joined provider token such as
-    // "raygunn" for the two query tokens "ray" + "gunn". Avoid arbitrary
-    // substring matches that could accept a different title like "Gunners".
     const phraseInTitle = normalizedQuery.length >= 3 && ` ${normalized} `.includes(` ${normalizedQuery} `);
     const joinedTokenMatch = qTokens.length >= 2 && cTokens.some((token) => token === joinedQueryTokens);
     const compactTokenMatch = candidateCompact === compactQuery || joinedTokenMatch;
@@ -235,12 +218,6 @@ function dedupeCandidates(candidates, query) {
 }
 
 module.exports = {
-  normalizeTitle,
-  compactTitle,
-  tokens,
-  titleMatch,
-  rankCandidates,
-  dedupeCandidates,
-  canonicalKey,
-  extractYear,
+  normalizeTitle, compactTitle, tokens, titleMatch,
+  rankCandidates, dedupeCandidates, canonicalKey, extractYear,
 };
