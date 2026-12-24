@@ -1,4 +1,4 @@
-// scraper.js
+﻿// scraper.js
 'use strict';
 
 const https = require('https');
@@ -77,7 +77,7 @@ function decodeHtmlEntities(str) {
   let out = String(str || '');
   const named = {
     amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
-    ndash: '–', mdash: '—', hellip: '…', raquo: '»', laquo: '«',
+    ndash: 'â€“', mdash: 'â€”', hellip: 'â€¦', raquo: 'Â»', laquo: 'Â«',
   };
   for (let i = 0; i < 3; i += 1) {
     const next = out
@@ -180,8 +180,8 @@ function cleanTitle(rawTitle, pageUrl = '') {
   const decoded = safeDecode(rawTitle);
   const cleaned = decoded
     .replace(/\s+/g, ' ')
-    .replace(/^(?:download|watch\s+online|stream)\s*[-–—:|]?\s*/i, '')
-    .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
+    .replace(/^(?:download|watch\s+online|stream)\s*[-â€“â€”:|]?\s*/i, '')
+    .replace(/\s*[-|â€“â€”]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
     .trim();
   if (!cleaned || cleaned.length < 2 || JUNK_TITLE_RE.test(cleaned)) {
     return pageUrl ? titleFromSlug(pageUrl) : 'Stream';
@@ -440,7 +440,7 @@ function parseReleaseMeta(raw) {
   const codecTag = /HEVC|x265|H\.?265/i.test(text) ? 'HEVC'
     : /AV1/i.test(text) ? 'AV1'
     : /AVC|x264|H\.?264/i.test(text) ? 'AVC' : '';
-  const cbfcMatch = text.match(/\bCBFC\s*(?:[-–—:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
+  const cbfcMatch = text.match(/\bCBFC\s*(?:[-â€“â€”:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
   const audioParts = [];
   if (/TrueHD\s*5\.1/i.test(text)) audioParts.push('TrueHD 5.1');
@@ -524,6 +524,21 @@ function hasExplicitNoResultsMarker($, html) {
   return /not\s+found|404/i.test(titleText) && String(html || '').length < 25000;
 }
 
+const _wafBlockedHosts = new Map();
+const WAF_BLOCK_TTL_MS = 5 * 60 * 1000;
+function isHostWafBlocked(originKey) {
+  const until = _wafBlockedHosts.get(originKey);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    _wafBlockedHosts.delete(originKey);
+    return false;
+  }
+  return true;
+}
+function markHostWafBlocked(originKey) {
+  if (!originKey) return;
+  _wafBlockedHosts.set(originKey, Date.now() + WAF_BLOCK_TTL_MS);
+}
 const _deadSearchPaths = new Map();
 const _feedRangeSig = new Map();
 function feedRangeSignature(cards) {
@@ -926,6 +941,11 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
     if (searchTimedOut()) {
       probes.push({ baseUrl, skipped: 'search-budget-exceeded' });
       break;
+    }
+    const originKey = normalizeOrigin(baseUrl);
+    if (effectiveQuery && isHostWafBlocked(originKey)) {
+      probes.push({ baseUrl, statusCode: 403, reason: 'waf-host-cooldown', skipped: 'host-403-skip' });
+      continue;
     }
     const homeSigs = effectiveQuery ? await withTimeout(getHomeSignature(baseUrl), 3500, 'home-timeout').catch(() => new Set()) : new Set();
     const candidateUrls = [];
@@ -1498,7 +1518,7 @@ async function extractStreams(pageUrl, site) {
     const rawHeading = $('h1, .entry-title, .post-title, title, .mainTitle')
       .first()
       .text()
-      .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
+      .replace(/\s*[-|â€“â€”]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
     const pageTitle = ld.title || cleanTitle(rawHeading, finalUrl);
 
     const secondaryPages = [];
@@ -1656,3 +1676,4 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
+
