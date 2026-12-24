@@ -1,4 +1,4 @@
 node_modules/
-.chrome-profile/
 .cache/
-package-lock.json
+.env
+npm-debug.log*
