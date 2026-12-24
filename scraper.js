@@ -1,4 +1,4 @@
-﻿// scraper.js
+// scraper.js
 'use strict';
 
 const https = require('https');
@@ -77,7 +77,7 @@ function decodeHtmlEntities(str) {
   let out = String(str || '');
   const named = {
     amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
-    ndash: 'â€“', mdash: 'â€”', hellip: 'â€¦', raquo: 'Â»', laquo: 'Â«',
+    ndash: '–', mdash: '—', hellip: '…', raquo: '»', laquo: '«',
   };
   for (let i = 0; i < 3; i += 1) {
     const next = out
@@ -180,8 +180,8 @@ function cleanTitle(rawTitle, pageUrl = '') {
   const decoded = safeDecode(rawTitle);
   const cleaned = decoded
     .replace(/\s+/g, ' ')
-    .replace(/^(?:download|watch\s+online|stream)\s*[-â€“â€”:|]?\s*/i, '')
-    .replace(/\s*[-|â€“â€”]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
+    .replace(/^(?:download|watch\s+online|stream)\s*[-–—:|]?\s*/i, '')
+    .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '')
     .trim();
   if (!cleaned || cleaned.length < 2 || JUNK_TITLE_RE.test(cleaned)) {
     return pageUrl ? titleFromSlug(pageUrl) : 'Stream';
@@ -440,7 +440,7 @@ function parseReleaseMeta(raw) {
   const codecTag = /HEVC|x265|H\.?265/i.test(text) ? 'HEVC'
     : /AV1/i.test(text) ? 'AV1'
     : /AVC|x264|H\.?264/i.test(text) ? 'AVC' : '';
-  const cbfcMatch = text.match(/\bCBFC\s*(?:[-â€“â€”:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
+  const cbfcMatch = text.match(/\bCBFC\s*(?:[-–—:]\s*)?(U\/?A\d*\+?|A|U)\b/i);
   const cbfc = cbfcMatch ? `CBFC ${cbfcMatch[1].toUpperCase()}` : '';
   const audioParts = [];
   if (/TrueHD\s*5\.1/i.test(text)) audioParts.push('TrueHD 5.1');
@@ -539,6 +539,7 @@ function markHostWafBlocked(originKey) {
   if (!originKey) return;
   _wafBlockedHosts.set(originKey, Date.now() + WAF_BLOCK_TTL_MS);
 }
+
 const _deadSearchPaths = new Map();
 const _feedRangeSig = new Map();
 function feedRangeSignature(cards) {
@@ -968,8 +969,6 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
     }
 
     const searchPathCap = Math.max(3, Number(process.env.SEARCH_PATH_CAP) || 8);
-    // Fetch several query variants concurrently, then parse in request order.
-    // This broadens coverage without making every request wait behind a slow mirror.
     const selectedTargets = candidateUrls.slice(0, effectiveQuery ? searchPathCap : 3);
     const fetchedPages = new Array(selectedTargets.length);
     const rendererSlots = Math.max(0, MAX_SEARCH_RENDERER_CALLS - rendererCalls);
@@ -1000,12 +999,24 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
         continue;
       }
       if (error) {
+        const is403 = /status code 403|403/i.test(String(error));
+        if (is403 && !rendererUsed) {
+          markHostWafBlocked(originKey);
+          probes.push({ target, statusCode: 403, error, skipped: 'waf-403-abort-host' });
+          break;
+        }
         probes.push({ target, error });
         continue;
       }
       if (rendererUsed) rendererCalls += 1;
 
       if (!html) {
+        const is403 = /403|waf/i.test(String(reason || ''));
+        if (is403 && !rendererUsed) {
+          markHostWafBlocked(originKey);
+          probes.push({ target, statusCode: 403, htmlLen: 0, reason, rendererUsed, skipped: 'waf-403-abort-host' });
+          break;
+        }
         probes.push({ target, htmlLen: 0, reason, rendererUsed, skipped: 'empty-html' });
         continue;
       }
@@ -1043,7 +1054,6 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
         rawCards.length >= 6 &&
         overlap >= Math.max(6, Math.floor(Math.min(12, rawCards.length) * 0.6));
       if ((page.statusCode === 404 || /status code 404/i.test(String(reason || ''))) && /\/search\//i.test(target)) {
-        const originKey = normalizeOrigin(baseUrl);
         const set = _deadSearchPaths.get(originKey) || new Set();
         set.add('/search/');
         _deadSearchPaths.set(originKey, set);
@@ -1095,7 +1105,6 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
         }
       }
     }
-
   }
 
   if (effectiveQuery && (items.length === 0 || includeArchive || broad) && _depth === 0 && !searchTimedOut()) {
@@ -1144,6 +1153,7 @@ async function searchSiteWithMeta(site, query = '', _depth = 0, { includeArchive
       } catch (_) {}
     });
   }
+
   if (effectiveQuery && items.length === 0 && _depth === 0 && !searchTimedOut()) {
     if (site.id === 'pikahd') {
       await withTimeout(searchPikaHdFallback(bases[0] || resolvedBase, effectiveQuery, seenUrls, items, probes), 6000, 'pikahd-fallback-budget').catch(() => {});
@@ -1518,7 +1528,7 @@ async function extractStreams(pageUrl, site) {
     const rawHeading = $('h1, .entry-title, .post-title, title, .mainTitle')
       .first()
       .text()
-      .replace(/\s*[-|â€“â€”]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
+      .replace(/\s*[-|–—]\s*(MalluMV|DVDPlay|MovieNation|MoviesNation|PikaHD|KatMovieHD).*$/i, '');
     const pageTitle = ld.title || cleanTitle(rawHeading, finalUrl);
 
     const secondaryPages = [];
@@ -1676,4 +1686,3 @@ module.exports = {
   fetchHtmlWithFallback,
   http,
 };
-
