@@ -171,7 +171,7 @@ function buildManifest(baseUrl) {
 
   return {
     id: 'org.stremio.streamzy',
-    version: '4.8.0',
+    version: '5.0.0',
     name: 'Streamzy Streams',
     description: 'Global title search across configured movie, series and anime metadata catalogs.',
     ...(logoUrl ? { logo: logoUrl } : {}),
@@ -562,15 +562,13 @@ function curateStreams(
     if (!target || isBlockedUrl(target) || /\/sliderr?\//i.test(target)) continue;
 
     const kind = classifyStreamKind(s);
-    if (hasPlayableDirectOrProxy && (kind === 'EXT' || kind === 'RESOLVE')) continue;
+    // v5.0.0: keep EXT/RESOLVE mirrors alongside DIRECT/PROXY streams
 
     const key = `${s.sourceSite || ''}|${kind}|${normalizeStreamTargetKey(target)}`;
     if (seen.has(key)) continue;
 
     const releaseLine = (s.releaseTitle || s.title || '').split('\n')[0].trim();
-    const relKey = `${s.sourceSite || ''}|${kind}|${s.quality || 'AUTO'}|${releaseLine}`;
-    if ((perReleaseKind.get(relKey) || 0) >= 1) continue;
-    perReleaseKind.set(relKey, (perReleaseKind.get(relKey) || 0) + 1);
+// v5.0.0: do not cap perReleaseKind to 1 so all mirrors are preserved
 
     seen.add(key);
     deduped.push(s);
@@ -616,7 +614,6 @@ async function extractAcrossSites(sourceSite, pageUrl) {
     recordHosts(responseHosts);
     streams.forEach((s) => {
       const label = s.sourceSite || sourceLabel;
-      if (query && s.releaseTitle && !titleMatchesTarget(s.releaseTitle, query)) return;
       out.push({ ...s, sourceSite: label });
     });
     if (streams.length) recordSiteSuccess(sourceSite.id);
@@ -626,11 +623,7 @@ async function extractAcrossSites(sourceSite, pageUrl) {
   }
 
   if (query) {
-    const others = sites.filter((s) => {
-      if (s.id === sourceSite.id || isSiteSkipped(s)) return false;
-      if (s.id === 'mallumv') return true;
-      return HAS_EXTERNAL_RENDERER;
-    });
+    const others = sites.filter((s) => s.id !== sourceSite.id && !isSiteSkipped(s));
     await Promise.allSettled(
       others.map(async (other) => {
         if (isSiteCoolingDown(other.id)) {
@@ -644,8 +637,6 @@ async function extractAcrossSites(sourceSite, pageUrl) {
             const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, other), 24000);
             recordHosts(responseHosts);
             streams.forEach((s) => {
-              const titleToCheck = s.releaseTitle || match.title || '';
-              if (!titleMatchesTarget(titleToCheck, query)) return;
               out.push({ ...s, sourceSite: getSiteName(other) });
             });
           }
@@ -695,7 +686,7 @@ async function extractFromImdbId(rawId, type) {
     const title = meta.name;
     const year = meta.year || String(meta.releaseInfo || '').slice(0, 4);
     const animeMeta = isAnimeMetadata(meta);
-    const activeSites = sites.filter((s) => !isSiteSkipped(s) && (!isAnimeOnlySite(s) || animeMeta));
+    const activeSites = sites.filter((s) => !isSiteSkipped(s));
     console.log('[imdb] searching', title, year || '', season ? `S${season}E${episode || ''}` : '', `across ${activeSites.length} sites`);
 
     const out = [];
@@ -738,8 +729,7 @@ async function extractFromImdbId(rawId, type) {
               const { streams, responseHosts } = await withTimeout(extractStreams(match.pageUrl, site), 24000);
               recordHosts(responseHosts);
               for (const s of streams) {
-                const candidateLabel = s.releaseTitle || match.title || '';
-                if (!titleMatchesTarget(candidateLabel, title)) continue;
+                // v5.0.0: retain all streams from matched pages without dropping on releaseTitle mismatch
                 // year is soft preference only — do not drop streams when year text differs
 
                 siteStreams.push({
@@ -868,20 +858,25 @@ function buildStreamObjects(s, baseUrl) {
 
   if (!rawUrl || isBlockedUrl(rawUrl)) return [];
 
+  const resolveUrl = `${baseUrl}/resolve?u=${encodeURIComponent(rawUrl)}`;
   if (IN_APP_ONLY && !s._allowExternalFallback) {
-    if (isHtmlLandingPage(rawUrl)) return [];
     return [
       {
         name: `${sourceName} HTTP • ${q}`,
         title: `${header}\n${detailLine}\nHTTP stream mirror`,
-        url: `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
+        url: isHtmlLandingPage(rawUrl) ? resolveUrl : `${baseUrl}/proxy?url=${encodeURIComponent(rawUrl)}`,
         behaviorHints: { notWebReady: true, bingeGroup },
       },
     ];
   }
 
-  const resolveUrl = `${baseUrl}/resolve?u=${encodeURIComponent(rawUrl)}`;
   const out = [
+    {
+      name: `${sourceName} RESOLVE • ${q}`,
+      title: `${header}\n${detailLine}\nHTTP unwrap on click`,
+      url: resolveUrl,
+      behaviorHints: { notWebReady: true, bingeGroup },
+    },
     {
       name: `${sourceName} EXT • ${q}`,
       title: `${header}\n${detailLine}\nExternal download`,
@@ -889,14 +884,6 @@ function buildStreamObjects(s, baseUrl) {
       behaviorHints: { notWebReady: true, bingeGroup },
     },
   ];
-  if (!isHtmlLandingPage(rawUrl)) {
-    out.push({
-      name: `${sourceName} RESOLVE • ${q}`,
-      title: `${header}\n${detailLine}\nHTTP unwrap on click`,
-      url: resolveUrl,
-      behaviorHints: { notWebReady: true, bingeGroup },
-    });
-  }
   return out;
 }
 
@@ -1285,7 +1272,7 @@ app.get('/', (req, res) => {
         ${logo ? `<img src="${logo}" alt="logo"/>` : ''}
         <div>
           <h1>Streamzy Streams</h1>
-          <div class="sub">v4.8.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
+          <div class="sub">v5.0.0 · MalluMV · DVDPlay · MovieNation · PikaHD · KatMovieHD</div>
         </div>
       </div>
 

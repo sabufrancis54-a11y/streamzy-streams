@@ -11,8 +11,8 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const HTTP_TIMEOUT_MS = Number(process.env.SCRAPER_TIMEOUT_MS) || 10000;
-const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 48;
-const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 90;
+const SECONDARY_PAGE_CAP = Number(process.env.SECONDARY_PAGE_CAP) || 120;
+const CANDIDATE_CAP = Number(process.env.CANDIDATE_CAP) || 250;
 const MAX_SEARCH_RENDERER_CALLS = Number(process.env.MAX_SEARCH_RENDERER_CALLS) || 2;
 const SITEMAP_CACHE_TTL_MS = Number(process.env.SITEMAP_CACHE_TTL_MS) || 15 * 60 * 1000;
 
@@ -63,7 +63,7 @@ const _searchCache = new Map();
 const _streamCache = new Map();
 const _sitemapCache = new Map();
 const SEARCH_TTL = 5 * 60 * 1000;
-const SEARCH_EMPTY_TTL = 15 * 1000;
+const SEARCH_EMPTY_TTL = 0;
 const STREAM_TTL = 12 * 60 * 1000;
 const STREAM_EMPTY_TTL = 20 * 1000;
 
@@ -775,7 +775,7 @@ async function searchSitemapIndex(siteId, baseUrl, query, seenUrls, items, probe
     }
   }
   scored.sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.pageUrl.length - b.pageUrl.length);
-  for (const row of scored.slice(0, 15)) {
+  for (const row of scored.slice(0, 50)) {
     items.push({ title: row.title, pageUrl: row.pageUrl, poster: row.poster });
   }
 }
